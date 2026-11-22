@@ -41,6 +41,9 @@ import {
   validateRemoteSettings,
   type RemotePicField,
 } from "./remotePictureApi";
+import { type CancelToken } from "../utils/cancel";
+import { batchAbortToken, isStopRequested } from "../utils/batchLock";
+import { getString } from "../utils/locale";
 
 const LOG = "[zotero-docling]";
 
@@ -436,10 +439,13 @@ export function formatServerErrors(data: ConvertResponse): string {
  * Caller is responsible for any UI feedback AND for applying status tags
  * (call `applyStatusTagsToParents` after a batch) — this function only
  * returns the per-attachment result.
+ *
+ * `cancel` (the batch's abort token) stops the client-side wait and skips
+ * every write to Zotero; the result is then "skipped" with its reason.
  */
 export async function convertAttachment(
   item: Zotero.Item,
-  options?: { force?: boolean },
+  options?: { force?: boolean; cancel?: CancelToken },
 ): Promise<ConvertResult> {
   // Dedupe: if a conversion for this exact attachment is already running
   // somewhere, skip the duplicate rather than queueing a second one.
@@ -454,13 +460,35 @@ export async function convertAttachment(
   }
 }
 
+/**
+ * Convert one PDF of a running batch, or skip it if the batch was told to
+ * stop before this PDF started. Shared by the menu and auto-convert batches.
+ */
+export async function convertOrSkip(
+  item: Zotero.Item,
+  force = false,
+): Promise<ConvertResult> {
+  // Stop sending new PDFs once shutdown has begun (audit M7).
+  if (!addon.data.alive) {
+    return { status: "skipped", reason: "Plugin is shutting down" };
+  }
+  if (isStopRequested()) {
+    return { status: "skipped", reason: getString("batch-stopped-reason") };
+  }
+  return convertAttachment(item, { force, cancel: batchAbortToken() });
+}
+
 async function convertAttachmentInner(
   item: Zotero.Item,
-  options?: { force?: boolean },
+  options?: { force?: boolean; cancel?: CancelToken },
 ): Promise<ConvertResult> {
   // The auth secret lives in the login manager; make sure it is loaded.
   await settleSecrets();
   const force = options?.force ?? false;
+  const cancel = options?.cancel;
+  if (cancel?.cancelled) {
+    return { status: "skipped", reason: cancel.reason ?? "Cancelled" };
+  }
 
   // --- 1. Guard checks ---
   if (!(await isConvertiblePdf(item))) {
@@ -550,17 +578,23 @@ async function convertAttachmentInner(
 
   // --- 6. Talk to docling-serve via sync or async transport ---
   log(`send ${serverUrl} file=${filename}`);
-  const outcome = await fetchConvertResult(serverUrl, form, api);
+  const outcome = await fetchConvertResult(serverUrl, form, api, cancel);
   // Hint context: only add remote-API causes when the feature actually ran.
   const hintCtx = {
     enabled: !!remote,
     providerUrl: remote && settings ? settings.url : "",
   };
   if (!outcome.ok) {
-    return {
-      status: "error",
-      message: enrichRemotePicError(outcome.message, hintCtx),
-    };
+    return outcome.cancelled
+      ? { status: "skipped", reason: outcome.message }
+      : {
+          status: "error",
+          message: enrichRemotePicError(outcome.message, hintCtx),
+        };
+  }
+  // Aborted after the result arrived: write nothing to Zotero.
+  if (cancel?.cancelled) {
+    return { status: "skipped", reason: cancel.reason ?? "Cancelled" };
   }
   const data = outcome.data;
 

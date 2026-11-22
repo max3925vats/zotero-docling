@@ -5,6 +5,7 @@
 import { getPref } from "../utils/prefs";
 import { enrichServerError } from "../utils/serverErrorHints";
 import { RequestTimeoutError, withRequestTimeout } from "../utils/timeout";
+import { CancelledError, sleep, type CancelToken } from "../utils/cancel";
 import { toast } from "./ui";
 import { buildAuthHeader } from "./credentials";
 import {
@@ -33,7 +34,13 @@ function log(...args: unknown[]): void {
 // ---------------------------------------------------------------------------
 
 export type FetchOutcome =
-  { ok: true; data: ConvertResponse } | { ok: false; message: string };
+  | { ok: true; data: ConvertResponse }
+  | { ok: false; message: string; cancelled?: true };
+
+/** Outcome for a request cut short by the batch's abort token. */
+function cancelledOutcome(e: CancelledError): FetchOutcome {
+  return { ok: false, message: e.message, cancelled: true };
+}
 
 interface TaskStatusResponse {
   task_id?: string;
@@ -130,6 +137,7 @@ async function fetchConvertResultSync(
   serverUrl: string,
   form: FormData,
   api: WebApis,
+  cancel?: CancelToken,
 ): Promise<FetchOutcome> {
   try {
     return await withRequestTimeout(
@@ -144,8 +152,10 @@ async function fetchConvertResultSync(
         return parseConvertResponse(response);
       },
       api.AbortController,
+      cancel,
     );
   } catch (e) {
+    if (e instanceof CancelledError) return cancelledOutcome(e);
     Zotero.debug(`${LOG} sync fetch failed: ${(e as Error).message}`);
     return {
       ok: false,
@@ -158,11 +168,6 @@ async function fetchConvertResultSync(
   }
 }
 
-/** Plain sleep — no abort plumbing (no server-side cancel; see README "Known limitations"). */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /**
  * Async transport: submit job → poll status → fetch result.
  * Avoids upstream proxy/gateway timeouts on long VLM conversions.
@@ -171,6 +176,7 @@ async function fetchConvertResultAsync(
   serverUrl: string,
   form: FormData,
   api: WebApis,
+  cancel?: CancelToken,
 ): Promise<FetchOutcome> {
   const pollSec = Math.max(
     1,
@@ -205,12 +211,14 @@ async function fetchConvertResultAsync(
         };
       },
       api.AbortController,
+      cancel,
     );
     if ("label" in submitted) {
       return { ok: false, message: `Submit ${submitted.label}` };
     }
     submitBody = submitted.body;
   } catch (e) {
+    if (e instanceof CancelledError) return cancelledOutcome(e);
     Zotero.debug(`${LOG} async submit failed: ${(e as Error).message}`);
     return {
       ok: false,
@@ -238,7 +246,14 @@ async function fetchConvertResultAsync(
   let consecutiveFailures = 0;
   let unresponsiveToastShown = false;
   while (true) {
-    await sleep(pollSec * 1000);
+    // The batch's abort token cuts the sleep short on shutdown, so this
+    // loop never outlives the plugin. The server task keeps running.
+    try {
+      await sleep(pollSec * 1000, cancel);
+    } catch (e) {
+      if (e instanceof CancelledError) return cancelledOutcome(e);
+      throw e;
+    }
 
     if (Date.now() - startedAt > maxWaitMs) {
       return {
@@ -282,9 +297,11 @@ async function fetchConvertResultAsync(
           return { ok: true as const, status: parsed as TaskStatusResponse };
         },
         api.AbortController,
+        cancel,
       );
       consecutiveFailures = 0;
     } catch (e) {
+      if (e instanceof CancelledError) return cancelledOutcome(e);
       // A poll that times out counts as one failed poll, like a network blip.
       consecutiveFailures++;
       Zotero.debug(
@@ -343,8 +360,10 @@ async function fetchConvertResultAsync(
         return parseConvertResponse(r);
       },
       api.AbortController,
+      cancel,
     );
   } catch (e) {
+    if (e instanceof CancelledError) return cancelledOutcome(e);
     Zotero.debug(`${LOG} async result fetch failed: ${(e as Error).message}`);
     return {
       ok: false,
@@ -365,10 +384,11 @@ export async function fetchConvertResult(
   serverUrl: string,
   form: FormData,
   api: WebApis,
+  cancel?: CancelToken,
 ): Promise<FetchOutcome> {
   const useAsync = (getPref("useAsyncEndpoint") ?? false) as boolean;
   log(`transport=${useAsync ? "async" : "sync"}`);
   return useAsync
-    ? fetchConvertResultAsync(serverUrl, form, api)
-    : fetchConvertResultSync(serverUrl, form, api);
+    ? fetchConvertResultAsync(serverUrl, form, api, cancel)
+    : fetchConvertResultSync(serverUrl, form, api, cancel);
 }
