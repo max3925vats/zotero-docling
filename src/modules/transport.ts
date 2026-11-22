@@ -7,6 +7,7 @@ import { enrichServerError } from "../utils/serverErrorHints";
 import { RequestTimeoutError, withRequestTimeout } from "../utils/timeout";
 import { CancelledError, sleep, type CancelToken } from "../utils/cancel";
 import { toast } from "./ui";
+import { ConcurrencyLimiter } from "../utils/concurrencyLimiter";
 import { buildAuthHeader } from "./credentials";
 import {
   formatServerErrors,
@@ -41,6 +42,24 @@ export type FetchOutcome =
 function cancelledOutcome(e: CancelledError): FetchOutcome {
   return { ok: false, message: e.message, cancelled: true };
 }
+
+/**
+ * The upload for one conversion. The transport clears `form` once the PDF
+ * has been sent, so a conversion waiting on docling-serve doesn't keep its
+ * PDF in memory for the minutes or hours the server takes.
+ */
+export interface UploadPayload {
+  form: FormData | null;
+}
+
+/**
+ * PDFs uploaded to the async endpoint at once, across all batches. In async
+ * mode a batch keeps more conversions in flight than the server runs (see
+ * effectiveConcurrency), so uploads are capped separately to keep them from
+ * competing for bandwidth.
+ */
+const MAX_PARALLEL_UPLOADS = 2;
+const uploadLimiter = new ConcurrencyLimiter(MAX_PARALLEL_UPLOADS);
 
 interface TaskStatusResponse {
   task_id?: string;
@@ -135,7 +154,7 @@ async function parseConvertResponse(r: Response): Promise<FetchOutcome> {
 /** Sync transport: POST + immediate response. */
 async function fetchConvertResultSync(
   serverUrl: string,
-  form: FormData,
+  payload: UploadPayload,
   api: WebApis,
   cancel?: CancelToken,
 ): Promise<FetchOutcome> {
@@ -145,7 +164,7 @@ async function fetchConvertResultSync(
       async (signal) => {
         const response = await api.fetch(`${serverUrl}/v1/convert/file`, {
           method: "POST",
-          body: form,
+          body: payload.form,
           headers: buildAuthHeader(),
           signal,
         });
@@ -182,7 +201,7 @@ export function pollAfterMs(lastGapMs: number, pollMs: number): number {
  */
 async function fetchConvertResultAsync(
   serverUrl: string,
-  form: FormData,
+  payload: UploadPayload,
   api: WebApis,
   cancel?: CancelToken,
 ): Promise<FetchOutcome> {
@@ -195,36 +214,41 @@ async function fetchConvertResultAsync(
   // pref UI also clamps these.
   const maxWaitMs = asyncMaxWaitMs(getPref("asyncMaxWaitMin"));
 
-  // 1. Submit
+  // 1. Submit (at most MAX_PARALLEL_UPLOADS at once; the upload timeout
+  // starts once this upload's turn comes)
   const authHeaders = buildAuthHeader();
   let submitBody: TaskStatusResponse;
   try {
-    const submitted = await withRequestTimeout(
-      timeoutMs("asyncUploadTimeoutMin", 5),
-      async (signal) => {
-        const r = await api.fetch(`${serverUrl}/v1/convert/file/async`, {
-          method: "POST",
-          body: form,
-          headers: authHeaders,
-          signal,
-        });
-        if (!r.ok) {
-          // Include the server's reason (e.g. a 422 for an option set in
-          // Advanced JSON), not just the status line.
-          const outcome = await parseConvertResponse(r);
-          return { label: outcome.ok ? httpLabelOf(r) : outcome.message };
-        }
-        return {
-          body: (await r.json().catch(() => ({}))) as TaskStatusResponse,
-        };
-      },
-      api.AbortController,
-      cancel,
+    const submitted = await uploadLimiter.run(() =>
+      withRequestTimeout(
+        timeoutMs("asyncUploadTimeoutMin", 5),
+        async (signal) => {
+          const r = await api.fetch(`${serverUrl}/v1/convert/file/async`, {
+            method: "POST",
+            body: payload.form,
+            headers: authHeaders,
+            signal,
+          });
+          if (!r.ok) {
+            // Include the server's reason (e.g. a 422 for an option set in
+            // Advanced JSON), not just the status line.
+            const outcome = await parseConvertResponse(r);
+            return { label: outcome.ok ? httpLabelOf(r) : outcome.message };
+          }
+          return {
+            body: (await r.json().catch(() => ({}))) as TaskStatusResponse,
+          };
+        },
+        api.AbortController,
+        cancel,
+      ),
     );
     if ("label" in submitted) {
       return { ok: false, message: `Submit ${submitted.label}` };
     }
     submitBody = submitted.body;
+    // Uploaded: let the PDF go while docling-serve works on it.
+    payload.form = null;
   } catch (e) {
     if (e instanceof CancelledError) return cancelledOutcome(e);
     Zotero.debug(`${LOG} async submit failed: ${(e as Error).message}`);
@@ -408,13 +432,13 @@ async function fetchConvertResultAsync(
 /** Dispatch to sync or async transport based on the useAsyncEndpoint pref. */
 export async function fetchConvertResult(
   serverUrl: string,
-  form: FormData,
+  payload: UploadPayload,
   api: WebApis,
   cancel?: CancelToken,
 ): Promise<FetchOutcome> {
   const useAsync = (getPref("useAsyncEndpoint") ?? false) as boolean;
   log(`transport=${useAsync ? "async" : "sync"}`);
   return useAsync
-    ? fetchConvertResultAsync(serverUrl, form, api, cancel)
-    : fetchConvertResultSync(serverUrl, form, api, cancel);
+    ? fetchConvertResultAsync(serverUrl, payload, api, cancel)
+    : fetchConvertResultSync(serverUrl, payload, api, cancel);
 }

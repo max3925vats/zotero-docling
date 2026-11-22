@@ -25,7 +25,7 @@ import {
   enrichServerError,
 } from "../utils/serverErrorHints";
 import { buildAuthHeader } from "./credentials";
-import { fetchConvertResult, timeoutMs } from "./transport";
+import { fetchConvertResult, timeoutMs, type UploadPayload } from "./transport";
 import { RequestTimeoutError, withRequestTimeout } from "../utils/timeout";
 import {
   getSecret,
@@ -525,18 +525,7 @@ async function convertAttachmentInner(
   // their existing markdown (audit H3).
   const previousMd = force ? findMatchingMdChild(parentItemID, filename) : null;
 
-  // --- 4. Read bytes ---
-  let pdfBytes: Uint8Array;
-  try {
-    pdfBytes = await IOUtils.read(pdfPath);
-  } catch (e) {
-    return {
-      status: "error",
-      message: `Failed to read PDF: ${(e as Error).message}`,
-    };
-  }
-
-  // --- 5. Build form + POST ---
+  // --- 4. Resolve the server ---
   const normalizedUrl = normalizeServerUrl(
     (getPref("serverUrl") as string) ?? "",
   );
@@ -569,16 +558,15 @@ async function convertAttachmentInner(
     remote = buildRemotePicField(mode, settings, key);
   }
 
-  let form: FormData;
-  try {
-    form = buildConvertForm(pdfBytes, filename, api, remote);
-  } catch (e) {
-    return { status: "error", message: (e as Error).message };
-  }
+  // --- 5. Read bytes + build form ---
+  const read = await readPdfForm(pdfPath, filename, api, remote);
+  if ("error" in read) return { status: "error", message: read.error };
+  const payload: UploadPayload = { form: read.form };
 
   // --- 6. Talk to docling-serve via sync or async transport ---
   log(`send ${serverUrl} file=${filename}`);
-  const outcome = await fetchConvertResult(serverUrl, form, api, cancel);
+  const outcome = await fetchConvertResult(serverUrl, payload, api, cancel);
+  payload.form = null;
   // Hint context: only add remote-API causes when the feature actually ran.
   const hintCtx = {
     enabled: !!remote,
@@ -757,6 +745,30 @@ async function convertAttachmentInner(
         : undefined,
     warning: exportWarning,
   };
+}
+
+/**
+ * Read a PDF and build its upload form. The bytes stay local to this
+ * function: the form's Blob holds its own copy, so once the transport drops
+ * the form after uploading, nothing keeps the PDF in memory.
+ */
+async function readPdfForm(
+  pdfPath: string,
+  filename: string,
+  api: WebApis,
+  remote?: RemotePicField,
+): Promise<{ form: FormData } | { error: string }> {
+  let pdfBytes: Uint8Array;
+  try {
+    pdfBytes = await IOUtils.read(pdfPath);
+  } catch (e) {
+    return { error: `Failed to read PDF: ${(e as Error).message}` };
+  }
+  try {
+    return { form: buildConvertForm(pdfBytes, filename, api, remote) };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
 }
 
 /**
