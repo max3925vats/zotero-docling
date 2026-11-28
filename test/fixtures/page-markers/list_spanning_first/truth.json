@@ -1,0 +1,13 @@
+{
+  "firstPage": 1,
+  "breaks": [
+    {
+      "prev": 1,
+      "next": 2
+    },
+    {
+      "prev": 2,
+      "next": 3
+    }
+  ]
+}
