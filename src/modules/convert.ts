@@ -320,8 +320,8 @@ export function buildConvertForm(
     // The two remote fields are mutually exclusive on the server; if Advanced
     // JSON sets either, drop whatever the UI built for both.
     if (
-      "picture_description_api" in parsed ||
-      "picture_description_custom_config" in parsed
+      jsonSets(parsed, "picture_description_api") ||
+      jsonSets(parsed, "picture_description_custom_config")
     ) {
       form.delete("picture_description_api");
       form.delete("picture_description_custom_config");
@@ -344,8 +344,21 @@ export function buildConvertForm(
 }
 
 /**
- * True when Advanced JSON has any of `keys`. An unparsable value counts as
- * "not set": buildConvertForm reports that error.
+ * True when the Advanced JSON object sets `key`. null counts as "not set",
+ * as buildConvertForm skips null values.
+ */
+function jsonSets(parsed: Record<string, unknown>, key: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(parsed, key) &&
+    parsed[key] !== null &&
+    parsed[key] !== undefined
+  );
+}
+
+/**
+ * True when Advanced JSON sets any of `keys` (to a value other than null).
+ * An unparsable value counts as "not set": buildConvertForm reports that
+ * error.
  */
 function advancedJsonSets(...keys: string[]): boolean {
   const raw = String(getPref("advancedJson") ?? "").trim();
@@ -354,7 +367,7 @@ function advancedJsonSets(...keys: string[]): boolean {
     const parsed = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
       return false;
-    return keys.some((k) => k in parsed);
+    return keys.some((k) => jsonSets(parsed, k));
   } catch {
     // Invalid JSON is reported by buildConvertForm; don't report it twice.
     return false;
