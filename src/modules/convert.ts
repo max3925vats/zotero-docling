@@ -850,8 +850,9 @@ function pageMarkerFormat(): string {
 
 /**
  * Replace docling's page-break sentinels with page markers. Never fails a
- * conversion: if the JSON is missing or doesn't match the markdown, pages
- * are counted from 1 and a warning goes to the debug output.
+ * conversion, and never writes a page number it can't be sure of: if the
+ * JSON is missing or doesn't match the markdown, the sentinels are removed,
+ * no page numbers are written, and a warning goes to the debug output.
  */
 function applyPageMarkers(
   md: string,
@@ -860,17 +861,19 @@ function applyPageMarkers(
   filename: string,
 ): string {
   try {
-    const { markdown, exact } = numberPageBreaks(md, jsonContent, format);
-    if (!exact) {
+    const res = numberPageBreaks(md, jsonContent, format);
+    if (!res.exact) {
+      const why =
+        jsonContent === undefined || jsonContent === null
+          ? "docling-serve returned no DoclingDocument JSON"
+          : res.breaks === null
+            ? "docling-serve's DoclingDocument JSON couldn't be read"
+            : `the markdown has ${res.sentinels} page breaks but the JSON has ${res.breaks}`;
       log(
-        `page markers: ${
-          jsonContent === undefined
-            ? "docling-serve returned no JSON"
-            : "the JSON's page breaks don't match the markdown"
-        } for ${filename}; counted pages from 1 instead`,
+        `page markers: no page numbers written for ${filename}, rather than guess: ${why}`,
       );
     }
-    return markdown;
+    return res.markdown;
   } catch (e) {
     // Not expected (the helpers don't throw); keep the text, drop sentinels.
     log(`page markers: skipped for ${filename} (${(e as Error).message})`);

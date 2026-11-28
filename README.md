@@ -320,6 +320,10 @@ First page text…
 - **Cost:** with this on, docling-serve also returns its JSON version of the
   document, so each response is about twice as large. With embedded images
   (the default) the images are sent twice.
+- If the plugin can't match docling's page data to the markdown (for
+  example, docling-serve sent no JSON), it writes no page numbers for that
+  file rather than guessing; the reason is in the debug output
+  (**Help → Debug Output Logging**). The rest of the markdown is unchanged.
 - **Limitation:** inside lists, or inline text that runs across a page
   break, docling places some page breaks late, so a marker can sit a few
   lines after the true start of its page. The numbers still stay in order.

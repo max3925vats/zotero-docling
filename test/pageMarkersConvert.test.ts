@@ -191,7 +191,7 @@ describe("page markers in conversions (#76)", function () {
     assert.isTrue(md!.startsWith("<!-- page 1 -->"));
   });
 
-  it("When the JSON doesn't match the markdown, then the .md is still attached with counted markers and a warning is logged", async function () {
+  it("When the JSON doesn't match the markdown, then the .md is still attached without page numbers and a warning is logged", async function () {
     // Arrange: blank_page markdown (3 breaks) with list_spanning JSON (4).
     const fx = fixture("blank_page");
     const other = fixture("list_spanning");
@@ -222,14 +222,23 @@ describe("page markers in conversions (#76)", function () {
 
     // Assert
     assert.strictEqual(out.result.status, "ok");
-    assert.deepStrictEqual(markerPages(out.md!), [1, 2, 3, 4]);
+    assert.deepStrictEqual(markerPages(out.md!), []);
+    assert.notInclude(out.md!, PAGE_BREAK_SENTINEL);
+    assert.notMatch(out.md!, /\n\n\n/);
+    assert.include(out.md!, "Five.");
     assert.isTrue(
-      lines.some((l) => /page markers/i.test(l) && /count/i.test(l)),
-      "a warning about counted page markers is logged",
+      lines.some(
+        (l) =>
+          /page markers/i.test(l) &&
+          /no page numbers/i.test(l) &&
+          /3 page breaks/.test(l) &&
+          /4/.test(l),
+      ),
+      "a warning that no page numbers were written, and why, is logged",
     );
   });
 
-  it("When the JSON is missing, then the .md is still attached with counted markers", async function () {
+  it("When the JSON is missing, then the .md is still attached without page numbers or sentinels", async function () {
     // Arrange
     set("addFrontmatter", false);
     const fx = fixture("blank_page");
@@ -245,7 +254,13 @@ describe("page markers in conversions (#76)", function () {
 
     // Assert
     assert.strictEqual(result.status, "ok");
-    assert.deepStrictEqual(markerPages(md!), [1, 2, 3, 4]);
+    assert.deepStrictEqual(markerPages(md!), []);
+    assert.notInclude(md!, PAGE_BREAK_SENTINEL);
+    assert.notMatch(md!, /\n\n\n/);
+    assert.strictEqual(
+      md,
+      numberPageBreaks(fx.markdown, undefined, FORMAT).markdown,
+    );
   });
 
   it("When page markers are off, then nothing extra is requested and the markdown is unchanged", async function () {

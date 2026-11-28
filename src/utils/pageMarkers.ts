@@ -407,21 +407,32 @@ function renderMarker(format: string, page: number): string {
 
 const LEADING_BLANK = /^(?:[ \t]*\n)+/;
 
+export interface NumberedMarkdown {
+  markdown: string;
+  /** True when page markers were written; false when none were. */
+  exact: boolean;
+  /** Sentinels found in the markdown. */
+  sentinels: number;
+  /** Page breaks found in the JSON; null if it couldn't be read. */
+  breaks: number | null;
+}
+
 /**
  * Replace the page-break sentinels docling wrote into `md` with page markers
  * built from `format` (`{page}` = PDF page number), and put the first page's
  * marker at the top.
  *
- * Exact when the JSON's breaks match the sentinels one to one: each break
- * gets a marker for every page after the last one marked, up to its next page
- * (a jump 3 → 5 gives 4 and 5; a break docling repeats gives nothing).
- * Otherwise pages are counted 1, 2, 3, … and `exact` is false.
+ * Only when the JSON's breaks match the sentinels one to one (`exact`): each
+ * break gets a marker for every page after the last one marked, up to its
+ * next page (a jump 3 → 5 gives 4 and 5; a break docling repeats gives
+ * nothing). Otherwise the page numbers can't be known, so none are written:
+ * the sentinels are removed and `exact` is false.
  */
 export function numberPageBreaks(
   md: string,
   doc: unknown,
   format: string,
-): { markdown: string; exact: boolean } {
+): NumberedMarkdown {
   const crlf = md.includes("\r\n");
   const text = crlf ? md.replace(/\r\n/g, "\n") : md;
   const pieces = text.split(PAGE_BREAK_SENTINEL);
@@ -447,7 +458,8 @@ export function numberPageBreaks(
       pagesAt.push(pages);
     }
   } else {
-    for (let k = 0; k <= sentinels; k++) pagesAt.push([k + 1]);
+    // Never guess: no markers anywhere, the sentinels are just removed.
+    for (let k = 0; k <= sentinels; k++) pagesAt.push([]);
   }
 
   const hasContent = text.trim() !== "";
@@ -490,10 +502,14 @@ export function numberPageBreaks(
     }
     parts.push(piece);
   }
-  const out = parts.join("");
+  let out = parts.join("");
+  // Removing a trailing sentinel shouldn't cost the file its final newline.
+  if (!exact && out && !out.endsWith("\n") && text.endsWith("\n")) out += "\n";
 
   return {
     markdown: crlf ? out.replace(/\n/g, "\r\n") : out,
     exact,
+    sentinels,
+    breaks: t === null ? null : t.breaks.length,
   };
 }

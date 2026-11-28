@@ -54,6 +54,25 @@ function sentinelPage(page: number): string {
   return `<!-- page ${page} -->`;
 }
 
+// A flat DoclingDocument with one text item per entry of `pages`.
+function pagesDoc(...pages: number[]) {
+  const texts = pages.map((page, i) => ({
+    self_ref: `#/texts/${i}`,
+    label: "text",
+    text: `t${i}`,
+    children: [],
+    content_layer: "body",
+    prov: [{ page_no: page }],
+  }));
+  return {
+    body: {
+      self_ref: "#/body",
+      children: texts.map((t) => ({ $ref: t.self_ref })),
+    },
+    texts,
+  };
+}
+
 describe("pageMarkers #cold", function () {
   describe("golden fixtures from docling-core", function () {
     it("When the fixtures are loaded, then all the planned cases are present", function () {
@@ -301,7 +320,7 @@ describe("pageMarkers #cold", function () {
       );
     });
 
-    it("When the sentinel count differs from the JSON's breaks, then it falls back to counting from 1", function () {
+    it("When the sentinel count differs from the JSON's breaks, then the sentinels are removed and no page number is written", function () {
       // Arrange — two sentinels, but the JSON has one break.
       const md = `A\n\n${PAGE_BREAK_SENTINEL}\n\nB\n\n${PAGE_BREAK_SENTINEL}\n\nC\n`;
 
@@ -309,21 +328,59 @@ describe("pageMarkers #cold", function () {
       const res = numberPageBreaks(md, twoPageDoc, FORMAT);
 
       // Assert
-      expect(res.exact).to.equal(false);
-      expect(res.markdown).to.equal(
-        "<!-- page 1 -->\n\nA\n\n<!-- page 2 -->\n\nB\n\n<!-- page 3 -->\n\nC\n",
-      );
+      expect(res).to.deep.equal({
+        markdown: "A\n\nB\n\nC\n",
+        exact: false,
+        sentinels: 2,
+        breaks: 1,
+      });
     });
 
-    it("When the JSON is missing or malformed, then it falls back to counting from 1", function () {
+    it("When the JSON is missing or malformed, then the sentinels are removed and no page number is written", function () {
+      for (const doc of [undefined, null, { body: { children: "nope" } }]) {
+        // Act
+        const res = numberPageBreaks(twoPageMd, doc, FORMAT);
+
+        // Assert
+        expect(res, JSON.stringify(doc)).to.deep.equal({
+          markdown: "A\n\nB\n",
+          exact: false,
+          sentinels: 1,
+          breaks: null,
+        });
+      }
+    });
+
+    it("When the JSON doesn't match and sentinels sit mid-line, at the ends or among blank lines, then they are removed without runs of blank lines", function () {
+      // Arrange
+      const S = PAGE_BREAK_SENTINEL;
+      const md = `${S}\n\nA ${S}B\n\n\n\n${S}\n\n\nC\n\n${S}\n\n${S}\n`;
+
       // Act
-      const res = numberPageBreaks(twoPageMd, undefined, FORMAT);
+      const res = numberPageBreaks(md, undefined, FORMAT);
 
       // Assert
       expect(res.exact).to.equal(false);
-      expect(res.markdown).to.equal(
-        "<!-- page 1 -->\n\nA\n\n<!-- page 2 -->\n\nB\n",
-      );
+      expect(res.markdown).to.not.include(S);
+      expect(res.markdown).to.not.match(/\n\n\n/);
+      expect(markerPages(res.markdown)).to.deep.equal([]);
+      expect(res.markdown).to.equal("A\n\nB\n\nC\n");
+    });
+
+    it("When the JSON doesn't match a golden fixture, then its content is kept without sentinels or markers", function () {
+      for (const fx of PAGE_MARKER_FIXTURES) {
+        // Act
+        const res = numberPageBreaks(fx.markdown, undefined, FORMAT);
+
+        // Assert
+        expect(res.exact, fx.name).to.equal(false);
+        expect(res.markdown, fx.name).to.not.include(PAGE_BREAK_SENTINEL);
+        expect(res.markdown, fx.name).to.not.match(/\n\n\n/);
+        expect(markerPages(res.markdown), fx.name).to.deep.equal([]);
+        expect(contentOnly(res.markdown, MARKER_RE), fx.name).to.equal(
+          contentOnly(fx.markdown, new RegExp(PAGE_BREAK_SENTINEL, "g")),
+        );
+      }
     });
 
     it("When the markdown uses CRLF, then the output keeps CRLF and markers are placed the same way", function () {
@@ -331,7 +388,7 @@ describe("pageMarkers #cold", function () {
       const md = twoPageMd.replace(/\n/g, "\r\n");
 
       // Act
-      const res = numberPageBreaks(md, undefined, FORMAT);
+      const res = numberPageBreaks(md, pagesDoc(1, 2), FORMAT);
 
       // Assert
       expect(res.markdown).to.equal(
@@ -342,7 +399,11 @@ describe("pageMarkers #cold", function () {
 
     it("When the format repeats {page}, then every occurrence is replaced", function () {
       // Act
-      const res = numberPageBreaks(twoPageMd, undefined, "[{page}/{page}]");
+      const res = numberPageBreaks(
+        twoPageMd,
+        pagesDoc(1, 2),
+        "[{page}/{page}]",
+      );
 
       // Assert
       expect(res.markdown).to.equal("[1/1]\n\nA\n\n[2/2]\n\nB\n");
@@ -350,7 +411,7 @@ describe("pageMarkers #cold", function () {
 
     it("When the format has no {page}, then it is used verbatim", function () {
       // Act
-      const res = numberPageBreaks(twoPageMd, undefined, "---");
+      const res = numberPageBreaks(twoPageMd, pagesDoc(1, 2), "---");
 
       // Assert
       expect(res.markdown).to.equal("---\n\nA\n\n---\n\nB\n");
@@ -358,7 +419,7 @@ describe("pageMarkers #cold", function () {
 
     it("When the format contains $-patterns, then they are not treated as replacement tokens", function () {
       // Act
-      const res = numberPageBreaks(twoPageMd, undefined, "$& p{page} $1");
+      const res = numberPageBreaks(twoPageMd, pagesDoc(1, 2), "$& p{page} $1");
 
       // Assert
       expect(res.markdown).to.equal("$& p1 $1\n\nA\n\n$& p2 $1\n\nB\n");
@@ -386,6 +447,8 @@ describe("pageMarkers #cold", function () {
       expect(res).to.deep.equal({
         markdown: "<!-- page 3 -->\n\nOnly\n",
         exact: true,
+        sentinels: 0,
+        breaks: 0,
       });
     });
 
@@ -402,7 +465,7 @@ describe("pageMarkers #cold", function () {
       const md = `A ${PAGE_BREAK_SENTINEL}B\n\n\n\n${PAGE_BREAK_SENTINEL}\n\n\nC`;
 
       // Act
-      const res = numberPageBreaks(md, undefined, FORMAT);
+      const res = numberPageBreaks(md, pagesDoc(1, 2, 3), FORMAT);
 
       // Assert
       expect(res.markdown).to.equal(
@@ -415,7 +478,7 @@ describe("pageMarkers #cold", function () {
       const md = `- a\n    - b\n\n    ${PAGE_BREAK_SENTINEL}\n\n    - c\n`;
 
       // Act
-      const res = numberPageBreaks(md, undefined, FORMAT);
+      const res = numberPageBreaks(md, pagesDoc(1, 2), FORMAT);
 
       // Assert
       expect(res.markdown).to.equal(
