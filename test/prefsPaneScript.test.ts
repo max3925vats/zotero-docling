@@ -37,6 +37,7 @@ describe("prefs pane script", function () {
       win = null;
       Zotero.Prefs.clear(`${PREFIX}.vlmPreset`, true);
       Zotero.Prefs.clear(`${PREFIX}.vlmPresetCustom`, true);
+      Zotero.Prefs.clear(`${PREFIX}.pageMarkers`, true);
     });
 
     it("runs onPrefsEvent('load') so script-filled fields show prefs", async function () {
@@ -60,6 +61,12 @@ describe("prefs pane script", function () {
         return el?.textContent ? el : null;
       }, 45000);
       assert.include(detail.textContent, 'Custom preset "zd_pane_test"');
+      // Page markers are off by default, so their format field is disabled.
+      const format = win.document.getElementById(
+        "zotero-docling-page-marker-format",
+      ) as HTMLInputElement | null;
+      assert.isOk(format, "page marker format field is in the pane");
+      assert.isTrue(format!.disabled, "format field disabled while off");
     });
   });
 });
