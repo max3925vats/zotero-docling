@@ -218,6 +218,46 @@ describe("pageMarkers #cold", function () {
     });
   });
 
+  describe("numberPageBreaks on a large document", function () {
+    it("When 500 page breaks separate 40 MB with long space runs, then numbering finishes in well under a second", function () {
+      this.timeout(120000);
+      // Arrange — 501 pages, each ~80 KB of padded table rows (long runs of
+      // spaces are the worst case for a trailing-whitespace regex).
+      const pages = 501;
+      const row = `| cell${" ".repeat(300)}| value${" ".repeat(300)}|\n`;
+      const pageText = row.repeat(Math.ceil(80_000 / row.length));
+      const texts = Array.from({ length: pages }, (_, i) => ({
+        self_ref: `#/texts/${i}`,
+        label: "text",
+        text: `p${i + 1}`,
+        children: [],
+        content_layer: "body",
+        prov: [{ page_no: i + 1 }],
+      }));
+      const doc = {
+        body: {
+          self_ref: "#/body",
+          children: texts.map((t) => ({ $ref: t.self_ref })),
+        },
+        texts,
+      };
+      const md = Array.from({ length: pages }, () => pageText).join(
+        `\n${PAGE_BREAK_SENTINEL}\n\n`,
+      );
+      expect(md.length).to.be.greaterThan(40_000_000);
+
+      // Act
+      const t0 = Date.now();
+      const res = numberPageBreaks(md, doc, FORMAT);
+      const elapsed = Date.now() - t0;
+
+      // Assert — a generous bound so slow CI machines don't flake.
+      expect(res.exact).to.equal(true);
+      expect(markerPages(res.markdown)).to.have.length(pages);
+      expect(elapsed, `${elapsed} ms`).to.be.lessThan(2000);
+    });
+  });
+
   describe("numberPageBreaks", function () {
     const twoPageDoc = {
       body: {

@@ -451,31 +451,46 @@ export function numberPageBreaks(
   }
 
   const hasContent = text.trim() !== "";
-  let out = "";
+  // Collect the output in parts and join once: re-trimming one growing string
+  // at every sentinel is quadratic (minutes for a 400-page, 40 MB result).
+  const parts: string[] = [];
+  // Drop trailing whitespace from the output so far. trimEnd() strips the
+  // same characters as /\s+$/ but scans from the end.
+  const trimTail = (): void => {
+    while (parts.length > 0) {
+      const last = parts[parts.length - 1].trimEnd();
+      if (last) {
+        parts[parts.length - 1] = last;
+        return;
+      }
+      parts.pop();
+    }
+  };
   for (let k = 0; k < pieces.length; k++) {
     let piece = pieces[k];
     const block = pagesAt[k].map((p) => renderMarker(format, p)).join("\n\n");
     if (k > 0) {
-      out = out.replace(/\s+$/, "");
+      trimTail();
       piece = piece.replace(LEADING_BLANK, "");
       if (block) {
-        if (out) out += "\n\n";
-        out += block;
-        if (piece.trim()) out += "\n\n";
+        if (parts.length > 0) parts.push("\n\n");
+        parts.push(block);
+        if (piece.trim()) parts.push("\n\n");
         else piece = piece.trim() === "" && piece.includes("\n") ? "\n" : "";
-      } else if (out && piece.trim()) {
-        out += "\n\n";
+      } else if (parts.length > 0 && piece.trim()) {
+        parts.push("\n\n");
       }
     } else if (block && hasContent) {
       piece = piece.replace(LEADING_BLANK, "");
-      if (piece.trim()) out = block + "\n\n";
+      if (piece.trim()) parts.push(block, "\n\n");
       else {
-        out = block;
+        parts.push(block);
         piece = "";
       }
     }
-    out += piece;
+    parts.push(piece);
   }
+  const out = parts.join("");
 
   return {
     markdown: crlf ? out.replace(/\n/g, "\r\n") : out,
