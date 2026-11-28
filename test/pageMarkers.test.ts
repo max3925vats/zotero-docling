@@ -397,6 +397,33 @@ describe("pageMarkers #cold", function () {
       expect(res.markdown.replace(/\r\n/g, "")).to.not.include("\n");
     });
 
+    it("When the markdown mixes CRLF and LF, then each content line keeps its own ending", function () {
+      // Arrange
+      const S = PAGE_BREAK_SENTINEL;
+      const md = `A\r\n\r\nB\nC\n\n${S}\r\n\r\nD\r\nE\n\n${S}\n\nF\n`;
+
+      // Act
+      const res = numberPageBreaks(md, pagesDoc(1, 2, 3), FORMAT);
+
+      // Assert — no lone LF becomes CRLF; the lines around markers are LF.
+      expect(res.exact).to.equal(true);
+      expect(res.markdown).to.equal(
+        "<!-- page 1 -->\n\nA\r\n\r\nB\nC\n\n<!-- page 2 -->\n\nD\r\nE\n\n<!-- page 3 -->\n\nF\n",
+      );
+    });
+
+    it("When mixed-ending markdown is stripped, then no lone LF becomes CRLF", function () {
+      // Arrange
+      const md = `A\r\nB\n\n${PAGE_BREAK_SENTINEL}\r\n\r\nC\r\n`;
+
+      // Act
+      const res = numberPageBreaks(md, undefined, FORMAT);
+
+      // Assert
+      expect(res.exact).to.equal(false);
+      expect(res.markdown).to.equal("A\r\nB\n\nC\r\n");
+    });
+
     it("When the format repeats {page}, then every occurrence is replaced", function () {
       // Act
       const res = numberPageBreaks(

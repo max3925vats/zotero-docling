@@ -405,7 +405,7 @@ function renderMarker(format: string, page: number): string {
   return format.split("{page}").join(String(page));
 }
 
-const LEADING_BLANK = /^(?:[ \t]*\n)+/;
+const LEADING_BLANK = /^(?:[ \t]*\r?\n)+/;
 
 export interface NumberedMarkdown {
   markdown: string;
@@ -433,7 +433,10 @@ export function numberPageBreaks(
   doc: unknown,
   format: string,
 ): NumberedMarkdown {
-  const crlf = md.includes("\r\n");
+  // All-CRLF markdown is worked on as LF and turned back into CRLF. Mixed
+  // endings are left as they are (only the lines we add are LF), so a lone
+  // LF never becomes CRLF.
+  const crlf = md.includes("\r\n") && !/(?:^|[^\r])\n/.test(md);
   const text = crlf ? md.replace(/\r\n/g, "\n") : md;
   const pieces = text.split(PAGE_BREAK_SENTINEL);
   const sentinels = pieces.length - 1;
