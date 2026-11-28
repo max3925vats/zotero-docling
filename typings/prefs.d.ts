@@ -18,6 +18,8 @@ declare namespace _ZoteroTypes {
       "forceOcr": boolean;
       "tableMode": string;
       "excludeImages": boolean;
+      "pageMarkers": boolean;
+      "pageMarkerFormat": string;
       "doFormulaEnrichment": boolean;
       "doCodeEnrichment": boolean;
       "doChartExtraction": boolean;

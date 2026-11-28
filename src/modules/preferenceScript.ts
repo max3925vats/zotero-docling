@@ -2,6 +2,7 @@
 //   - "Test Connection" button → hits docling-serve /health and shows result
 //   - Pipeline radio change → show/hide VLM section
 //   - Preset dropdowns "Custom…" entry → reveal a free-text input
+//   - Page markers checkbox → enable/disable the marker format field
 //   - "Reset to defaults" button → confirm + clear every plugin pref
 
 import { getLocaleID } from "../utils/locale";
@@ -36,6 +37,8 @@ export const ALL_PREF_KEYS: ReadonlyArray<string> = [
   "forceOcr",
   "tableMode",
   "excludeImages",
+  "pageMarkers",
+  "pageMarkerFormat",
   "doFormulaEnrichment",
   "doCodeEnrichment",
   "doChartExtraction",
@@ -148,6 +151,7 @@ export function registerPrefsScripts(win: Window): void {
     if (r) refreshers.push(r);
   };
   keep(bindPipelineToggle(win));
+  keep(bindPageMarkerToggle(win));
   keep(bindPresetCustomToggle(win, "vlm"));
   keep(bindPresetCustomToggle(win, "pic"));
   keep(bindAuthSchemeToggle(win));
@@ -448,6 +452,27 @@ function bindPipelineToggle(win: Window): (() => void) | void {
   const fromPref = () => apply(getPref("pipeline") as string);
   fromPref();
   return fromPref;
+}
+
+/**
+ * Page markers checkbox → the format field is editable only while it is on
+ * (#76). Exported for tests.
+ */
+export function bindPageMarkerToggle(win: Window): (() => void) | void {
+  const box = win.document.getElementById(
+    "zotero-docling-page-markers",
+  ) as HTMLElement | null;
+  const format = win.document.getElementById(
+    "zotero-docling-page-marker-format",
+  ) as HTMLInputElement | null;
+  if (!format) return;
+  const refresh = () => {
+    format.disabled = !((getPref("pageMarkers") ?? false) as boolean);
+  };
+  // The checkbox writes its pref after "command" fires, so read it next tick.
+  box?.addEventListener("command", () => setTimeout(refresh, 0));
+  refresh();
+  return refresh;
 }
 
 /**

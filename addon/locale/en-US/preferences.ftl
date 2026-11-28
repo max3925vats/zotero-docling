@@ -40,6 +40,10 @@ pref-frontmatter-help = Adds title, authors, year, doi, url, zotero_key, citatio
 pref-exclude-images =
     .label = Exclude images — keep only text and tables
 pref-exclude-images-help = By default every figure is embedded in the .md as base64 data, which can grow a paper's markdown by tens of megabytes. When enabled, each image is replaced with a tiny <!-- image --> placeholder comment instead.
+pref-page-markers =
+    .label = Add page-number markers
+pref-page-marker-format = Marker format
+pref-page-markers-help = Writes a marker at the start of each page. {"{"}page{"}"} is replaced with the page's position in the PDF (1, 2, 3, …), not the printed journal page number. Turning this on also asks docling-serve for its JSON, so each response is about twice as large (embedded images are sent twice).
 pref-export-folder = Export folder
 pref-export-folder-help = Absolute path. If set, every converted .md is ALSO written here. Filename uses the item's citation key when available, otherwise the Zotero item key. Leave empty to disable.
 
