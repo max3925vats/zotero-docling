@@ -881,7 +881,9 @@ function applyPageMarkers(
           ? "docling-serve returned no DoclingDocument JSON"
           : res.breaks === null
             ? "docling-serve's DoclingDocument JSON couldn't be read"
-            : `the markdown has ${res.sentinels} page breaks but the JSON has ${res.breaks}`;
+            : res.captionSpansPages
+              ? "a caption's content spans pages, which older docling versions number differently"
+              : `the markdown has ${res.sentinels} page breaks but the JSON has ${res.breaks}`;
       log(
         `page markers: no page numbers written for ${filename}, rather than guess: ${why}`,
       );

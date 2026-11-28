@@ -119,6 +119,7 @@ describe("pageMarkers #cold", function () {
           const res = numberPageBreaks(fx.markdown, fx.doc, FORMAT);
 
           // Assert
+          expect(res.captionSpansPages).to.equal(false);
           expect(res.exact).to.equal(true);
           expect(markerPages(res.markdown)).to.deep.equal(
             expectedPages(fx.truth),
@@ -237,6 +238,108 @@ describe("pageMarkers #cold", function () {
     });
   });
 
+  describe("captions whose content spans pages", function () {
+    // docling-core before 2.102 walks a caption's children in the main body
+    // walk; 2.102+ walks them inside the caption. When the children are on
+    // another page the breaks differ, with the same count, so we can't know
+    // which version made the markdown and write no page numbers.
+    function captionDoc(childPage: number) {
+      return {
+        body: {
+          self_ref: "#/body",
+          children: [
+            { $ref: "#/texts/0" },
+            { $ref: "#/pictures/0" },
+            { $ref: "#/texts/3" },
+          ],
+        },
+        pictures: [
+          {
+            self_ref: "#/pictures/0",
+            label: "picture",
+            children: [{ $ref: "#/texts/1" }],
+            captions: [{ $ref: "#/texts/1" }],
+            content_layer: "body",
+            prov: [{ page_no: 1 }],
+          },
+        ],
+        texts: [
+          {
+            self_ref: "#/texts/0",
+            label: "text",
+            text: "Intro",
+            children: [],
+            content_layer: "body",
+            prov: [{ page_no: 1 }],
+          },
+          {
+            self_ref: "#/texts/1",
+            label: "caption",
+            text: "Figure 1",
+            children: [{ $ref: "#/texts/2" }],
+            content_layer: "body",
+            prov: [{ page_no: 1 }],
+          },
+          {
+            self_ref: "#/texts/2",
+            label: "text",
+            text: "caption detail",
+            children: [],
+            content_layer: "body",
+            prov: [{ page_no: childPage }],
+          },
+          {
+            self_ref: "#/texts/3",
+            label: "text",
+            text: "Later",
+            children: [],
+            content_layer: "body",
+            prov: [{ page_no: 3 }],
+          },
+        ],
+      };
+    }
+    // Markdown with as many sentinels as our replay finds breaks, so only the
+    // caption check can make the result inexact.
+    function markdownFor(doc: unknown): string {
+      const n = pageTransitions(doc)!.breaks.length;
+      const parts = ["Intro", "Figure 1 caption detail"];
+      for (let i = 0; i < n; i++) parts.push(PAGE_BREAK_SENTINEL, `Later ${i}`);
+      return parts.join("\n\n") + "\n";
+    }
+
+    it("When a caption's child is on another page, then no page numbers are written and the reason is reported", function () {
+      // Arrange
+      const doc = captionDoc(2);
+      const md = markdownFor(doc);
+
+      // Act
+      const res = numberPageBreaks(md, doc, FORMAT);
+
+      // Assert
+      expect(res.captionSpansPages).to.equal(true);
+      expect(res.exact).to.equal(false);
+      expect(res.sentinels).to.equal(res.breaks);
+      expect(markerPages(res.markdown)).to.deep.equal([]);
+      expect(res.markdown).to.not.include(PAGE_BREAK_SENTINEL);
+      expect(res.markdown).to.not.match(/\n\n\n/);
+    });
+
+    it("When a caption's children are on the caption's own page, then the markers are written", function () {
+      // Arrange
+      const doc = captionDoc(1);
+      const md = markdownFor(doc);
+
+      // Act
+      const res = numberPageBreaks(md, doc, FORMAT);
+
+      // Assert
+      expect(res.captionSpansPages).to.equal(false);
+      expect(res.exact).to.equal(true);
+      expect(markerPages(res.markdown)).to.deep.equal([1, 2, 3]);
+    });
+  });
+
   describe("numberPageBreaks on a large document", function () {
     it("When 500 page breaks separate 40 MB with long space runs, then numbering finishes in well under a second", function () {
       this.timeout(120000);
@@ -333,6 +436,7 @@ describe("pageMarkers #cold", function () {
         exact: false,
         sentinels: 2,
         breaks: 1,
+        captionSpansPages: false,
       });
     });
 
@@ -347,6 +451,7 @@ describe("pageMarkers #cold", function () {
           exact: false,
           sentinels: 1,
           breaks: null,
+          captionSpansPages: false,
         });
       }
     });
@@ -476,6 +581,7 @@ describe("pageMarkers #cold", function () {
         exact: true,
         sentinels: 0,
         breaks: 0,
+        captionSpansPages: false,
       });
     });
 

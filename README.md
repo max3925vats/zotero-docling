@@ -324,6 +324,8 @@ First page text…
   example, docling-serve sent no JSON), it writes no page numbers for that
   file rather than guessing; the reason is in the debug output
   (**Help → Debug Output Logging**). The rest of the markdown is unchanged.
+  The same applies when a figure or table caption has content on another
+  page, because docling versions before 2.102 number those pages differently.
 - **Limitation:** inside lists, or inline text that runs across a page
   break, docling places some page breaks late, so a marker can sit a few
   lines after the true start of its page. The numbers still stay in order.

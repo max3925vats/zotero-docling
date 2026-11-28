@@ -313,6 +313,23 @@ class Replay {
     }
   }
 
+  /**
+   * True when some caption has content on a page other than its own.
+   * docling-core before 2.102 walks a caption's children in the main body
+   * walk (2.102+ walks them inside the caption), so such documents get
+   * different breaks, often with the same count, depending on the version.
+   */
+  captionSpansPages(): boolean {
+    for (const ref of this.captionRefs) {
+      const cap = this.m.resolve(ref);
+      for (const node of this.m.iterate(cap, null, true)) {
+        if (node === cap || node.kind !== "doc" || node.page === null) continue;
+        if (node.page !== cap.page) return true;
+      }
+    }
+    return false;
+  }
+
   private skipInWalk(node: WalkNode, root: Node | null): boolean {
     const nested = this.satelliteDescendants;
     return (
@@ -380,6 +397,12 @@ class Replay {
  * `doc` doesn't look like a DoclingDocument. Never throws.
  */
 export function pageTransitions(doc: unknown): PageTransitions | null {
+  return analyse(doc)?.transitions ?? null;
+}
+
+function analyse(
+  doc: unknown,
+): { transitions: PageTransitions; captionSpansPages: boolean } | null {
   try {
     if (!isObject(doc) || !isObject(doc.body)) return null;
     const m = new DocModel(doc);
@@ -395,7 +418,10 @@ export function pageTransitions(doc: unknown): PageTransitions | null {
 
     const replay = new Replay(m);
     replay.getParts(null, new Set([body.ref]));
-    return { firstPage, breaks: replay.breaks };
+    return {
+      transitions: { firstPage, breaks: replay.breaks },
+      captionSpansPages: replay.captionSpansPages(),
+    };
   } catch {
     return null;
   }
@@ -415,6 +441,11 @@ export interface NumberedMarkdown {
   sentinels: number;
   /** Page breaks found in the JSON; null if it couldn't be read. */
   breaks: number | null;
+  /**
+   * A caption has content on another page. docling-core versions number
+   * those breaks differently, so no page numbers are written.
+   */
+  captionSpansPages: boolean;
 }
 
 /**
@@ -422,10 +453,10 @@ export interface NumberedMarkdown {
  * built from `format` (`{page}` = PDF page number), and put the first page's
  * marker at the top.
  *
- * Only when the JSON's breaks match the sentinels one to one (`exact`): each
- * break gets a marker for every page after the last one marked, up to its
- * next page (a jump 3 → 5 gives 4 and 5; a break docling repeats gives
- * nothing). Otherwise the page numbers can't be known, so none are written:
+ * Only when the JSON's breaks match the sentinels one to one and no caption
+ * has content on another page (`exact`): each break gets a marker for every
+ * page after the last one marked, up to its next page (a jump 3 → 5 gives 4
+ * and 5; a break docling repeats gives nothing). Otherwise the page numbers can't be known, so none are written:
  * the sentinels are removed and `exact` is false.
  */
 export function numberPageBreaks(
@@ -441,8 +472,11 @@ export function numberPageBreaks(
   const pieces = text.split(PAGE_BREAK_SENTINEL);
   const sentinels = pieces.length - 1;
 
-  const t = pageTransitions(doc);
-  const exact = t !== null && t.breaks.length === sentinels;
+  const a = analyse(doc);
+  const t = a?.transitions ?? null;
+  const captionSpansPages = a?.captionSpansPages ?? false;
+  const exact =
+    t !== null && t.breaks.length === sentinels && !captionSpansPages;
 
   // Pages to mark at the top (index 0) and at each sentinel (index k + 1).
   const pagesAt: number[][] = [];
@@ -514,5 +548,6 @@ export function numberPageBreaks(
     exact,
     sentinels,
     breaks: t === null ? null : t.breaks.length,
+    captionSpansPages,
   };
 }
