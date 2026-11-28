@@ -1,0 +1,386 @@
+import { expect } from "chai";
+import {
+  PAGE_BREAK_SENTINEL,
+  pageTransitions,
+  numberPageBreaks,
+} from "../src/utils/pageMarkers";
+import { PAGE_MARKER_FIXTURES } from "./fixtures/page-markers/fixtures";
+
+// Style notes for this file (Goldberg testing best practices):
+//   #1.1 — 3-part test names (what / when / expected).
+//   #1.2 — AAA structure with explicit Arrange / Act / Assert comments.
+//   #1.3 — BDD-style `expect(...).to...` assertions.
+//   #1.11 — Tagged `#cold` (fast, no IO).
+//
+// The golden fixtures come from real docling-core 2.108.0
+// (scripts/make-page-fixtures.py): the DoclingDocument JSON, the markdown with
+// our sentinel, and docling's own (prev, next) page of every break.
+
+const FORMAT = "<!-- page {page} -->";
+const MARKER_RE = /<!-- page (\d+) -->/g;
+
+function markerPages(md: string): number[] {
+  return [...md.matchAll(MARKER_RE)].map((m) => Number(m[1]));
+}
+
+// Every PDF page once, in order: the first page, then for each break the pages
+// after the last one marked, up to the break's next page.
+function expectedPages(truth: {
+  firstPage: number | null;
+  breaks: { prev: number; next: number }[];
+}): number[] {
+  if (truth.firstPage === null) return [];
+  const pages = [truth.firstPage];
+  let current = truth.firstPage;
+  for (const b of truth.breaks) {
+    for (let p = current + 1; p <= b.next; p++) pages.push(p);
+    current = Math.max(current, b.next);
+  }
+  return pages;
+}
+
+// Content with every sentinel/marker removed and blank lines normalised.
+function contentOnly(md: string, re: RegExp): string {
+  return md
+    .replace(re, "")
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .join("\n")
+    .replace(/\n{2,}/g, "\n\n")
+    .trim();
+}
+
+function sentinelPage(page: number): string {
+  return `<!-- page ${page} -->`;
+}
+
+describe("pageMarkers #cold", function () {
+  describe("golden fixtures from docling-core", function () {
+    it("When the fixtures are loaded, then all the planned cases are present", function () {
+      // Arrange / Act
+      const names = PAGE_MARKER_FIXTURES.map((f) => f.name);
+
+      // Assert
+      expect(names).to.include.members([
+        "plain",
+        "blank_page",
+        "starts_page_2",
+        "list_spanning",
+        "list_spanning_first",
+        "list_new_page",
+        "table_picture",
+        "furniture",
+        "nested_group",
+        "out_of_order",
+        "single_page",
+        "empty",
+      ]);
+    });
+
+    for (const fx of PAGE_MARKER_FIXTURES) {
+      describe(fx.name, function () {
+        it("When pageTransitions reads the JSON, then it matches docling's own breaks and first page", function () {
+          // Act
+          const t = pageTransitions(fx.doc);
+
+          // Assert
+          expect(t).to.deep.equal(fx.truth);
+        });
+
+        it("When the fixture is generated, then the markdown has one sentinel per docling break", function () {
+          // Act
+          const count = fx.markdown.split(PAGE_BREAK_SENTINEL).length - 1;
+
+          // Assert
+          expect(count).to.equal(fx.truth.breaks.length);
+        });
+
+        it("When numberPageBreaks runs, then the markers follow the truth order and the result is exact", function () {
+          // Act
+          const res = numberPageBreaks(fx.markdown, fx.doc, FORMAT);
+
+          // Assert
+          expect(res.exact).to.equal(true);
+          expect(markerPages(res.markdown)).to.deep.equal(
+            expectedPages(fx.truth),
+          );
+          expect(res.markdown).to.not.include(PAGE_BREAK_SENTINEL);
+          expect(res.markdown).to.not.match(/\n\n\n/);
+          expect(contentOnly(res.markdown, MARKER_RE)).to.equal(
+            contentOnly(fx.markdown, new RegExp(PAGE_BREAK_SENTINEL, "g")),
+          );
+        });
+
+        it("When numberPageBreaks runs, then every marker sits on its own line with a blank line either side", function () {
+          // Act
+          const { markdown } = numberPageBreaks(fx.markdown, fx.doc, FORMAT);
+          const lines = markdown.split("\n");
+
+          // Assert
+          lines.forEach((line, i) => {
+            if (!MARKER_RE.test(line)) return;
+            MARKER_RE.lastIndex = 0;
+            expect(line).to.match(/^<!-- page \d+ -->$/);
+            if (i > 0) expect(lines[i - 1]).to.equal("");
+            if (i < lines.length - 1) expect(lines[i + 1]).to.equal("");
+          });
+        });
+      });
+    }
+
+    it("When docling's breaks are consistent, then each break yields the pages prev+1..next", function () {
+      // Arrange — fixtures where every break starts where the last ended.
+      const consistent = PAGE_MARKER_FIXTURES.filter((fx) =>
+        fx.truth.breaks.every((b, i, all) =>
+          i === 0 ? b.prev === fx.truth.firstPage : b.prev === all[i - 1].next,
+        ),
+      );
+
+      for (const fx of consistent) {
+        // Act
+        const res = numberPageBreaks(fx.markdown, fx.doc, FORMAT);
+        const viaPrev = fx.truth.firstPage === null ? [] : [fx.truth.firstPage];
+        for (const b of fx.truth.breaks)
+          for (let p = b.prev + 1; p <= b.next; p++) viaPrev.push(p);
+
+        // Assert
+        expect(markerPages(res.markdown), fx.name).to.deep.equal(viaPrev);
+      }
+      expect(consistent.length).to.be.greaterThan(5);
+    });
+
+    it("When docling repeats a break (list spanning pages), then the repeat is dropped and no page is lost", function () {
+      // Arrange — docling 2.108 emits (1,2) (3,4) (3,4) (4,5) here: the 2→3
+      // break inside the list is lost and 3→4 appears twice.
+      const fx = PAGE_MARKER_FIXTURES.find((f) => f.name === "list_spanning")!;
+
+      // Act
+      const res = numberPageBreaks(fx.markdown, fx.doc, FORMAT);
+
+      // Assert
+      expect(res.exact).to.equal(true);
+      expect(markerPages(res.markdown)).to.deep.equal([1, 2, 3, 4, 5]);
+    });
+  });
+
+  describe("pageTransitions", function () {
+    it("When the input is not a DoclingDocument, then it returns null without throwing", function () {
+      // Arrange
+      const inputs: unknown[] = [
+        null,
+        undefined,
+        42,
+        "doc",
+        [],
+        {},
+        { body: null },
+        { body: { children: "nope" } },
+        { body: { self_ref: "#/body", children: [{ $ref: "#/texts/9" }] } },
+        { body: { self_ref: "#/body", children: [{ $ref: "#/../x" }] } },
+      ];
+
+      for (const input of inputs) {
+        // Act / Assert
+        expect(() => pageTransitions(input)).to.not.throw();
+        expect(pageTransitions(input), JSON.stringify(input)).to.equal(null);
+      }
+    });
+
+    it("When the tree has a cycle, then it returns null instead of looping", function () {
+      // Arrange
+      const doc = {
+        body: {
+          self_ref: "#/body",
+          children: [{ $ref: "#/groups/0" }],
+        },
+        groups: [
+          {
+            self_ref: "#/groups/0",
+            label: "section",
+            children: [{ $ref: "#/groups/0" }],
+          },
+        ],
+        texts: [],
+      };
+
+      // Act / Assert
+      expect(pageTransitions(doc)).to.equal(null);
+    });
+
+    it("When the body is empty, then there is no first page and no break", function () {
+      // Act
+      const t = pageTransitions({
+        body: { self_ref: "#/body", children: [] },
+      });
+
+      // Assert
+      expect(t).to.deep.equal({ firstPage: null, breaks: [] });
+    });
+  });
+
+  describe("numberPageBreaks", function () {
+    const twoPageDoc = {
+      body: {
+        self_ref: "#/body",
+        children: [{ $ref: "#/texts/0" }, { $ref: "#/texts/1" }],
+      },
+      texts: [
+        {
+          self_ref: "#/texts/0",
+          label: "text",
+          text: "A",
+          children: [],
+          content_layer: "body",
+          prov: [{ page_no: 4 }],
+        },
+        {
+          self_ref: "#/texts/1",
+          label: "text",
+          text: "B",
+          children: [],
+          content_layer: "body",
+          prov: [{ page_no: 7 }],
+        },
+      ],
+    };
+    const twoPageMd = `A\n\n${PAGE_BREAK_SENTINEL}\n\nB\n`;
+
+    it("When the JSON matches the sentinels, then the real page numbers are used, with one marker per skipped page", function () {
+      // Act
+      const res = numberPageBreaks(twoPageMd, twoPageDoc, FORMAT);
+
+      // Assert
+      expect(res.exact).to.equal(true);
+      expect(res.markdown).to.equal(
+        [4, 5, 6, 7]
+          .map(sentinelPage)
+          .reduce(
+            (acc, m, i) => (i === 0 ? `${m}\n\nA\n\n` : `${acc}${m}\n\n`),
+            "",
+          ) + "B\n",
+      );
+    });
+
+    it("When the sentinel count differs from the JSON's breaks, then it falls back to counting from 1", function () {
+      // Arrange — two sentinels, but the JSON has one break.
+      const md = `A\n\n${PAGE_BREAK_SENTINEL}\n\nB\n\n${PAGE_BREAK_SENTINEL}\n\nC\n`;
+
+      // Act
+      const res = numberPageBreaks(md, twoPageDoc, FORMAT);
+
+      // Assert
+      expect(res.exact).to.equal(false);
+      expect(res.markdown).to.equal(
+        "<!-- page 1 -->\n\nA\n\n<!-- page 2 -->\n\nB\n\n<!-- page 3 -->\n\nC\n",
+      );
+    });
+
+    it("When the JSON is missing or malformed, then it falls back to counting from 1", function () {
+      // Act
+      const res = numberPageBreaks(twoPageMd, undefined, FORMAT);
+
+      // Assert
+      expect(res.exact).to.equal(false);
+      expect(res.markdown).to.equal(
+        "<!-- page 1 -->\n\nA\n\n<!-- page 2 -->\n\nB\n",
+      );
+    });
+
+    it("When the markdown uses CRLF, then the output keeps CRLF and markers are placed the same way", function () {
+      // Arrange
+      const md = twoPageMd.replace(/\n/g, "\r\n");
+
+      // Act
+      const res = numberPageBreaks(md, undefined, FORMAT);
+
+      // Assert
+      expect(res.markdown).to.equal(
+        "<!-- page 1 -->\r\n\r\nA\r\n\r\n<!-- page 2 -->\r\n\r\nB\r\n",
+      );
+      expect(res.markdown.replace(/\r\n/g, "")).to.not.include("\n");
+    });
+
+    it("When the format repeats {page}, then every occurrence is replaced", function () {
+      // Act
+      const res = numberPageBreaks(twoPageMd, undefined, "[{page}/{page}]");
+
+      // Assert
+      expect(res.markdown).to.equal("[1/1]\n\nA\n\n[2/2]\n\nB\n");
+    });
+
+    it("When the format has no {page}, then it is used verbatim", function () {
+      // Act
+      const res = numberPageBreaks(twoPageMd, undefined, "---");
+
+      // Assert
+      expect(res.markdown).to.equal("---\n\nA\n\n---\n\nB\n");
+    });
+
+    it("When the format contains $-patterns, then they are not treated as replacement tokens", function () {
+      // Act
+      const res = numberPageBreaks(twoPageMd, undefined, "$& p{page} $1");
+
+      // Assert
+      expect(res.markdown).to.equal("$& p1 $1\n\nA\n\n$& p2 $1\n\nB\n");
+    });
+
+    it("When there is no sentinel and the doc is single-page, then only the first marker is prepended", function () {
+      // Arrange
+      const doc = {
+        body: { self_ref: "#/body", children: [{ $ref: "#/texts/0" }] },
+        texts: [
+          {
+            self_ref: "#/texts/0",
+            label: "text",
+            text: "Only",
+            children: [],
+            prov: [{ page_no: 3 }],
+          },
+        ],
+      };
+
+      // Act
+      const res = numberPageBreaks("Only\n", doc, FORMAT);
+
+      // Assert
+      expect(res).to.deep.equal({
+        markdown: "<!-- page 3 -->\n\nOnly\n",
+        exact: true,
+      });
+    });
+
+    it("When the markdown is empty, then nothing is added", function () {
+      // Act
+      const res = numberPageBreaks("", undefined, FORMAT);
+
+      // Assert
+      expect(res.markdown).to.equal("");
+    });
+
+    it("When a sentinel sits mid-line or with extra blank lines, then the marker gets its own line without runs of blank lines", function () {
+      // Arrange
+      const md = `A ${PAGE_BREAK_SENTINEL}B\n\n\n\n${PAGE_BREAK_SENTINEL}\n\n\nC`;
+
+      // Act
+      const res = numberPageBreaks(md, undefined, FORMAT);
+
+      // Assert
+      expect(res.markdown).to.equal(
+        "<!-- page 1 -->\n\nA\n\n<!-- page 2 -->\n\nB\n\n<!-- page 3 -->\n\nC",
+      );
+    });
+
+    it("When a sentinel is indented inside a nested list, then the next item keeps its indentation", function () {
+      // Arrange
+      const md = `- a\n    - b\n\n    ${PAGE_BREAK_SENTINEL}\n\n    - c\n`;
+
+      // Act
+      const res = numberPageBreaks(md, undefined, FORMAT);
+
+      // Assert
+      expect(res.markdown).to.equal(
+        "<!-- page 1 -->\n\n- a\n    - b\n\n<!-- page 2 -->\n\n    - c\n",
+      );
+    });
+  });
+});
