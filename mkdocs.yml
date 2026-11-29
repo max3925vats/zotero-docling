@@ -1,0 +1,64 @@
+site_name: zotero-docling
+site_description: Convert Zotero PDF attachments to Markdown with Docling.
+site_url: https://max3925vats.github.io/zotero-docling/
+repo_url: https://github.com/max3925vats/zotero-docling
+repo_name: max3925vats/zotero-docling
+edit_uri: edit/main/docs/
+copyright: zotero-docling is licensed under AGPL-3.0-or-later.
+
+docs_dir: docs
+
+theme:
+  name: material
+  features:
+    - navigation.instant
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Setting up docling-serve: docling-serve.md
+  - Converting and re-converting: converting.md
+  - Remote vision APIs: remote-vision.md
+  - Preferences reference: preferences.md
+  - Troubleshooting: troubleshooting.md
+  - Changelog: changelog.md
+
+validation:
+  links:
+    not_found: warn
+    anchors: warn

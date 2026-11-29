@@ -40,3 +40,6 @@ NOTES.md
 # Local audit reports and implementation plans (not for the public repo)
 Audit_*.md
 plan/
+
+# MkDocs build output
+site/
