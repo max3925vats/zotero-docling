@@ -5,7 +5,9 @@
 import { getPref } from "../utils/prefs";
 import { enrichServerError } from "../utils/serverErrorHints";
 import { RequestTimeoutError, withRequestTimeout } from "../utils/timeout";
+import { CancelledError, sleep, type CancelToken } from "../utils/cancel";
 import { toast } from "./ui";
+import { ConcurrencyLimiter } from "../utils/concurrencyLimiter";
 import { buildAuthHeader } from "./credentials";
 import {
   formatServerErrors,
@@ -33,7 +35,31 @@ function log(...args: unknown[]): void {
 // ---------------------------------------------------------------------------
 
 export type FetchOutcome =
-  { ok: true; data: ConvertResponse } | { ok: false; message: string };
+  | { ok: true; data: ConvertResponse }
+  | { ok: false; message: string; cancelled?: true };
+
+/** Outcome for a request cut short by the batch's abort token. */
+function cancelledOutcome(e: CancelledError): FetchOutcome {
+  return { ok: false, message: e.message, cancelled: true };
+}
+
+/**
+ * The upload for one conversion. The transport clears `form` once the PDF
+ * has been sent, so a conversion waiting on docling-serve doesn't keep its
+ * PDF in memory for the minutes or hours the server takes.
+ */
+export interface UploadPayload {
+  form: FormData | null;
+}
+
+/**
+ * PDFs uploaded to the async endpoint at once, across all batches. In async
+ * mode a batch keeps more conversions in flight than the server runs (see
+ * effectiveConcurrency), so uploads are capped separately to keep them from
+ * competing for bandwidth.
+ */
+const MAX_PARALLEL_UPLOADS = 2;
+const uploadLimiter = new ConcurrencyLimiter(MAX_PARALLEL_UPLOADS);
 
 interface TaskStatusResponse {
   task_id?: string;
@@ -128,8 +154,9 @@ async function parseConvertResponse(r: Response): Promise<FetchOutcome> {
 /** Sync transport: POST + immediate response. */
 async function fetchConvertResultSync(
   serverUrl: string,
-  form: FormData,
+  payload: UploadPayload,
   api: WebApis,
+  cancel?: CancelToken,
 ): Promise<FetchOutcome> {
   try {
     return await withRequestTimeout(
@@ -137,15 +164,17 @@ async function fetchConvertResultSync(
       async (signal) => {
         const response = await api.fetch(`${serverUrl}/v1/convert/file`, {
           method: "POST",
-          body: form,
+          body: payload.form,
           headers: buildAuthHeader(),
           signal,
         });
         return parseConvertResponse(response);
       },
       api.AbortController,
+      cancel,
     );
   } catch (e) {
+    if (e instanceof CancelledError) return cancelledOutcome(e);
     Zotero.debug(`${LOG} sync fetch failed: ${(e as Error).message}`);
     return {
       ok: false,
@@ -158,9 +187,12 @@ async function fetchConvertResultSync(
   }
 }
 
-/** Plain sleep — no abort plumbing (no server-side cancel; see README "Known limitations"). */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * The gap before the next async status check: double the last one, up to
+ * the configured poll interval. Exported for tests.
+ */
+export function pollAfterMs(lastGapMs: number, pollMs: number): number {
+  return Math.min(pollMs, Math.max(1, lastGapMs) * 2);
 }
 
 /**
@@ -169,8 +201,9 @@ function sleep(ms: number): Promise<void> {
  */
 async function fetchConvertResultAsync(
   serverUrl: string,
-  form: FormData,
+  payload: UploadPayload,
   api: WebApis,
+  cancel?: CancelToken,
 ): Promise<FetchOutcome> {
   const pollSec = Math.max(
     1,
@@ -181,36 +214,43 @@ async function fetchConvertResultAsync(
   // pref UI also clamps these.
   const maxWaitMs = asyncMaxWaitMs(getPref("asyncMaxWaitMin"));
 
-  // 1. Submit
+  // 1. Submit (at most MAX_PARALLEL_UPLOADS at once; the upload timeout
+  // starts once this upload's turn comes)
   const authHeaders = buildAuthHeader();
   let submitBody: TaskStatusResponse;
   try {
-    const submitted = await withRequestTimeout(
-      timeoutMs("asyncUploadTimeoutMin", 5),
-      async (signal) => {
-        const r = await api.fetch(`${serverUrl}/v1/convert/file/async`, {
-          method: "POST",
-          body: form,
-          headers: authHeaders,
-          signal,
-        });
-        if (!r.ok) {
-          // Include the server's reason (e.g. a 422 for an option set in
-          // Advanced JSON), not just the status line.
-          const outcome = await parseConvertResponse(r);
-          return { label: outcome.ok ? httpLabelOf(r) : outcome.message };
-        }
-        return {
-          body: (await r.json().catch(() => ({}))) as TaskStatusResponse,
-        };
-      },
-      api.AbortController,
+    const submitted = await uploadLimiter.run(() =>
+      withRequestTimeout(
+        timeoutMs("asyncUploadTimeoutMin", 5),
+        async (signal) => {
+          const r = await api.fetch(`${serverUrl}/v1/convert/file/async`, {
+            method: "POST",
+            body: payload.form,
+            headers: authHeaders,
+            signal,
+          });
+          if (!r.ok) {
+            // Include the server's reason (e.g. a 422 for an option set in
+            // Advanced JSON), not just the status line.
+            const outcome = await parseConvertResponse(r);
+            return { label: outcome.ok ? httpLabelOf(r) : outcome.message };
+          }
+          return {
+            body: (await r.json().catch(() => ({}))) as TaskStatusResponse,
+          };
+        },
+        api.AbortController,
+        cancel,
+      ),
     );
     if ("label" in submitted) {
       return { ok: false, message: `Submit ${submitted.label}` };
     }
     submitBody = submitted.body;
+    // Uploaded: let the PDF go while docling-serve works on it.
+    payload.form = null;
   } catch (e) {
+    if (e instanceof CancelledError) return cancelledOutcome(e);
     Zotero.debug(`${LOG} async submit failed: ${(e as Error).message}`);
     return {
       ok: false,
@@ -234,11 +274,28 @@ async function fetchConvertResultAsync(
   //   (b) `consecutiveFailures` escalates: a Zotero.debug warning at 3
   //       failures, and a single toast at 10. Gives users a fast feedback
   //       loop when docling-serve dies mid-task, instead of appearing hung.
+  //
+  // Checks start 1 s after submit and the gap doubles up to the configured
+  // interval (see pollAfterMs), so a short PDF is picked up within about a
+  // second of finishing instead of a full interval later. Each check also
+  // asks the server to hold the request until the task finishes (`wait`);
+  // docling-serve's Ray engine does, its local and RQ engines answer at
+  // once, and then we sleep out the rest of the gap as before.
   const startedAt = Date.now();
+  const pollMs = pollSec * 1000;
+  let gapMs = Math.min(1000, pollMs);
+  let delayMs = gapMs;
   let consecutiveFailures = 0;
   let unresponsiveToastShown = false;
   while (true) {
-    await sleep(pollSec * 1000);
+    // The batch's abort token cuts the sleep short on shutdown, so this
+    // loop never outlives the plugin. The server task keeps running.
+    try {
+      if (delayMs > 0) await sleep(delayMs, cancel);
+    } catch (e) {
+      if (e instanceof CancelledError) return cancelledOutcome(e);
+      throw e;
+    }
 
     if (Date.now() - startedAt > maxWaitMs) {
       return {
@@ -247,16 +304,22 @@ async function fetchConvertResultAsync(
       };
     }
 
+    // The next check comes one (longer) gap after this one. A held request
+    // (long-poll) shortens the sleep below.
+    gapMs = pollAfterMs(gapMs, pollMs);
+    delayMs = gapMs;
+    const askedAt = Date.now();
     let poll:
       { ok: false; label: string } | { ok: true; status: TaskStatusResponse };
     try {
       poll = await withRequestTimeout(
-        timeoutMs("pollTimeoutSec", 30),
+        // The server may hold the request for up to `wait` seconds.
+        timeoutMs("pollTimeoutSec", 30) + pollMs,
         async (signal) => {
-          const r = await api.fetch(`${serverUrl}/v1/status/poll/${taskId}`, {
-            headers: authHeaders,
-            signal,
-          });
+          const r = await api.fetch(
+            `${serverUrl}/v1/status/poll/${taskId}?wait=${pollSec}`,
+            { headers: authHeaders, signal },
+          );
           if (!r.ok) {
             // 5xx/429 from a proxy or a busy server are usually transient:
             // throw so the catch below counts a failed poll and keeps going
@@ -282,9 +345,11 @@ async function fetchConvertResultAsync(
           return { ok: true as const, status: parsed as TaskStatusResponse };
         },
         api.AbortController,
+        cancel,
       );
       consecutiveFailures = 0;
     } catch (e) {
+      if (e instanceof CancelledError) return cancelledOutcome(e);
       // A poll that times out counts as one failed poll, like a network blip.
       consecutiveFailures++;
       Zotero.debug(
@@ -328,7 +393,9 @@ async function fetchConvertResultAsync(
     if (s === "skipped") {
       return { ok: false, message: "Async task skipped by server" };
     }
-    // pending / started / undefined → keep polling
+    // pending / started / undefined → keep polling. If the server held the
+    // request (long-poll), only sleep out what's left of the gap.
+    delayMs = Math.max(0, delayMs - (Date.now() - askedAt));
   }
 
   // 3. Fetch result
@@ -343,8 +410,10 @@ async function fetchConvertResultAsync(
         return parseConvertResponse(r);
       },
       api.AbortController,
+      cancel,
     );
   } catch (e) {
+    if (e instanceof CancelledError) return cancelledOutcome(e);
     Zotero.debug(`${LOG} async result fetch failed: ${(e as Error).message}`);
     return {
       ok: false,
@@ -363,12 +432,13 @@ async function fetchConvertResultAsync(
 /** Dispatch to sync or async transport based on the useAsyncEndpoint pref. */
 export async function fetchConvertResult(
   serverUrl: string,
-  form: FormData,
+  payload: UploadPayload,
   api: WebApis,
+  cancel?: CancelToken,
 ): Promise<FetchOutcome> {
   const useAsync = (getPref("useAsyncEndpoint") ?? false) as boolean;
   log(`transport=${useAsync ? "async" : "sync"}`);
   return useAsync
-    ? fetchConvertResultAsync(serverUrl, form, api)
-    : fetchConvertResultSync(serverUrl, form, api);
+    ? fetchConvertResultAsync(serverUrl, payload, api, cancel)
+    : fetchConvertResultSync(serverUrl, payload, api, cancel);
 }

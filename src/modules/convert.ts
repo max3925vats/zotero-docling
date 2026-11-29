@@ -9,8 +9,7 @@
 import { getPref, setPref } from "../utils/prefs";
 import {
   hasMarkdownChild,
-  getLocalFilePath,
-  isConvertiblePdf,
+  convertiblePdfPath,
   mdNameForPdf,
   findMatchingMdChild,
   trashItem,
@@ -25,7 +24,7 @@ import {
   enrichServerError,
 } from "../utils/serverErrorHints";
 import { buildAuthHeader } from "./credentials";
-import { fetchConvertResult, timeoutMs } from "./transport";
+import { fetchConvertResult, timeoutMs, type UploadPayload } from "./transport";
 import { RequestTimeoutError, withRequestTimeout } from "../utils/timeout";
 import {
   getSecret,
@@ -41,6 +40,9 @@ import {
   validateRemoteSettings,
   type RemotePicField,
 } from "./remotePictureApi";
+import { type CancelToken } from "../utils/cancel";
+import { batchAbortToken, isStopRequested } from "../utils/batchLock";
+import { getString } from "../utils/locale";
 
 const LOG = "[zotero-docling]";
 
@@ -357,6 +359,8 @@ const TAG_DONE = "docling/done";
 const TAG_INCOMPLETE = "docling/incomplete";
 const TAG_ERROR = "docling/error";
 const ALL_STATUS_TAGS = [TAG_DONE, TAG_INCOMPLETE, TAG_ERROR];
+/** Parents saved per status-tag transaction. */
+const STATUS_TAG_CHUNK = 50;
 
 /**
  * Aggregate a batch of (item, result) pairs by parent item and apply exactly
@@ -369,6 +373,12 @@ const ALL_STATUS_TAGS = [TAG_DONE, TAG_INCOMPLETE, TAG_ERROR];
  *   - some OK + some errors     → docling/incomplete
  *   - all errors (no OK)        → docling/error
  *   - all skipped               → no change
+ *
+ * Parents are saved in one transaction per STATUS_TAG_CHUNK rather than one
+ * each, so a large batch doesn't end with hundreds of transactions in a row.
+ * Parents that already carry exactly the right tag aren't saved at all. If a
+ * chunk's transaction fails, its parents are retried one at a time so one
+ * bad item can't cost the rest their tags.
  */
 export async function applyStatusTagsToParents(
   results: Array<{ item: Zotero.Item; result: ConvertResult }>,
@@ -390,22 +400,50 @@ export async function applyStatusTagsToParents(
     perParent.set(parentID as number, s);
   }
 
+  const updates: Array<{ parent: Zotero.Item; tag: string }> = [];
   for (const [parentID, s] of perParent) {
     if (s.ok === 0 && s.error === 0) continue; // all-skipped — leave existing tag
     const tag =
       s.error === 0 ? TAG_DONE : s.ok === 0 ? TAG_ERROR : TAG_INCOMPLETE;
+    const parent = Zotero.Items.get(parentID);
+    if (!parent) continue;
+    const current = ALL_STATUS_TAGS.filter((t) => parent.hasTag(t));
+    if (current.length === 1 && current[0] === tag) continue; // already right
+    updates.push({ parent, tag });
+  }
+
+  const retag = ({ parent, tag }: { parent: Zotero.Item; tag: string }) => {
+    for (const t of ALL_STATUS_TAGS) parent.removeTag(t);
+    parent.addTag(tag, 0);
+  };
+
+  for (let i = 0; i < updates.length; i += STATUS_TAG_CHUNK) {
+    const chunk = updates.slice(i, i + STATUS_TAG_CHUNK);
     try {
-      const parent = Zotero.Items.get(parentID);
-      if (!parent) continue;
-      await withDbLock(async () => {
-        for (const t of ALL_STATUS_TAGS) parent.removeTag(t);
-        parent.addTag(tag, 0);
-        await parent.saveTx();
-      });
+      await withDbLock(() =>
+        Zotero.DB.executeTransaction(async () => {
+          for (const u of chunk) {
+            retag(u);
+            await u.parent.save();
+          }
+        }),
+      );
     } catch (e) {
       Zotero.debug(
-        `${LOG} applyStatusTags parent=${parentID} failed (non-fatal): ${(e as Error).message}`,
+        `${LOG} applyStatusTags chunk failed, retrying one by one: ${(e as Error).message}`,
       );
+      for (const u of chunk) {
+        try {
+          await withDbLock(async () => {
+            retag(u);
+            await u.parent.saveTx();
+          });
+        } catch (err) {
+          Zotero.debug(
+            `${LOG} applyStatusTags parent=${u.parent.id} failed (non-fatal): ${(err as Error).message}`,
+          );
+        }
+      }
     }
   }
 }
@@ -436,10 +474,13 @@ export function formatServerErrors(data: ConvertResponse): string {
  * Caller is responsible for any UI feedback AND for applying status tags
  * (call `applyStatusTagsToParents` after a batch) — this function only
  * returns the per-attachment result.
+ *
+ * `cancel` (the batch's abort token) stops the client-side wait and skips
+ * every write to Zotero; the result is then "skipped" with its reason.
  */
 export async function convertAttachment(
   item: Zotero.Item,
-  options?: { force?: boolean },
+  options?: { force?: boolean; cancel?: CancelToken },
 ): Promise<ConvertResult> {
   // Dedupe: if a conversion for this exact attachment is already running
   // somewhere, skip the duplicate rather than queueing a second one.
@@ -454,28 +495,48 @@ export async function convertAttachment(
   }
 }
 
+/**
+ * Convert one PDF of `owner`'s running batch, or skip it if that batch was
+ * told to stop before this PDF started. Shared by the menu and auto-convert
+ * batches.
+ */
+export async function convertOrSkip(
+  item: Zotero.Item,
+  owner: "menu" | "auto-convert",
+  force = false,
+): Promise<ConvertResult> {
+  // Stop sending new PDFs once shutdown has begun (audit M7).
+  if (!addon.data.alive) {
+    return { status: "skipped", reason: "Plugin is shutting down" };
+  }
+  if (isStopRequested(owner)) {
+    return { status: "skipped", reason: getString("batch-stopped-reason") };
+  }
+  return convertAttachment(item, { force, cancel: batchAbortToken() });
+}
+
 async function convertAttachmentInner(
   item: Zotero.Item,
-  options?: { force?: boolean },
+  options?: { force?: boolean; cancel?: CancelToken },
 ): Promise<ConvertResult> {
   // The auth secret lives in the login manager; make sure it is loaded.
   await settleSecrets();
   const force = options?.force ?? false;
+  const cancel = options?.cancel;
+  if (cancel?.cancelled) {
+    return { status: "skipped", reason: cancel.reason ?? "Cancelled" };
+  }
 
-  // --- 1. Guard checks ---
-  if (!(await isConvertiblePdf(item))) {
+  // --- 1–2. Guard checks + local file (needed early for the filename-aware
+  // skip), with one existence check ---
+  const pdfPath = await convertiblePdfPath(item);
+  if (!pdfPath) {
     return {
       status: "skipped",
       reason: "Not a locally-stored PDF attachment with a parent item",
     };
   }
   const parentItemID = item.parentItemID as number;
-
-  // --- 2. Resolve local file (needed early for the filename-aware skip) ---
-  const pdfPath = await getLocalFilePath(item);
-  if (!pdfPath) {
-    return { status: "error", message: "PDF file not available locally" };
-  }
   const filename = PathUtils.filename(pdfPath);
 
   // --- 3. Skip-if-exists ---
@@ -497,18 +558,7 @@ async function convertAttachmentInner(
   // their existing markdown (audit H3).
   const previousMd = force ? findMatchingMdChild(parentItemID, filename) : null;
 
-  // --- 4. Read bytes ---
-  let pdfBytes: Uint8Array;
-  try {
-    pdfBytes = await IOUtils.read(pdfPath);
-  } catch (e) {
-    return {
-      status: "error",
-      message: `Failed to read PDF: ${(e as Error).message}`,
-    };
-  }
-
-  // --- 5. Build form + POST ---
+  // --- 4. Resolve the server ---
   const normalizedUrl = normalizeServerUrl(
     (getPref("serverUrl") as string) ?? "",
   );
@@ -541,26 +591,31 @@ async function convertAttachmentInner(
     remote = buildRemotePicField(mode, settings, key);
   }
 
-  let form: FormData;
-  try {
-    form = buildConvertForm(pdfBytes, filename, api, remote);
-  } catch (e) {
-    return { status: "error", message: (e as Error).message };
-  }
+  // --- 5. Read bytes + build form ---
+  const read = await readPdfForm(pdfPath, filename, api, remote);
+  if ("error" in read) return { status: "error", message: read.error };
+  const payload: UploadPayload = { form: read.form };
 
   // --- 6. Talk to docling-serve via sync or async transport ---
   log(`send ${serverUrl} file=${filename}`);
-  const outcome = await fetchConvertResult(serverUrl, form, api);
+  const outcome = await fetchConvertResult(serverUrl, payload, api, cancel);
+  payload.form = null;
   // Hint context: only add remote-API causes when the feature actually ran.
   const hintCtx = {
     enabled: !!remote,
     providerUrl: remote && settings ? settings.url : "",
   };
   if (!outcome.ok) {
-    return {
-      status: "error",
-      message: enrichRemotePicError(outcome.message, hintCtx),
-    };
+    return outcome.cancelled
+      ? { status: "skipped", reason: outcome.message }
+      : {
+          status: "error",
+          message: enrichRemotePicError(outcome.message, hintCtx),
+        };
+  }
+  // Aborted after the result arrived: write nothing to Zotero.
+  if (cancel?.cancelled) {
+    return { status: "skipped", reason: cancel.reason ?? "Cancelled" };
   }
   const data = outcome.data;
 
@@ -624,9 +679,10 @@ async function convertAttachmentInner(
   }
 
   // --- 10. Import as a Zotero attachment (if enabled) ---
-  // Both the import and the follow-up setField/saveTx go through the global
-  // DB lock — parallel batches (maxConcurrency > 1) otherwise race on
-  // SQLite transactions and intermittently fail.
+  // The import goes through the global DB lock — parallel batches
+  // (maxConcurrency > 1) otherwise race on SQLite transactions and
+  // intermittently fail. The title is set by importFromFile in the same
+  // transaction, rather than by a second save afterwards.
   let attachmentID: number | undefined;
   if (attachToItem) {
     let newAttachment: Zotero.Item;
@@ -636,6 +692,7 @@ async function convertAttachmentInner(
           file: tmpPath,
           parentItemID,
           contentType: "text/markdown",
+          title: mdName,
         }),
       );
     } catch (e) {
@@ -644,16 +701,6 @@ async function convertAttachmentInner(
         status: "error",
         message: `Failed to import attachment: ${(e as Error).message}`,
       };
-    }
-    try {
-      await withDbLock(async () => {
-        newAttachment.setField("title", mdName);
-        await newAttachment.saveTx();
-      });
-    } catch (e) {
-      Zotero.debug(
-        `${LOG} title set failed (non-fatal): ${(e as Error).message}`,
-      );
     }
     attachmentID = newAttachment.id;
 
@@ -673,15 +720,28 @@ async function convertAttachmentInner(
   // Naming: citationKey when set on the parent (BBT), else parent's Zotero key.
   // Two PDFs under one parent will produce the same export filename — last
   // write wins. Documented in the README.
+  //
+  // Written to a per-item temp file and moved into place, so the export is
+  // always one complete conversion. With Parallel conversions > 1, two PDFs
+  // under one parent write this path at the same time; a direct write could
+  // interleave them, and a folder watcher (Obsidian, an indexer) could read
+  // a half-written file.
   let exportWarning: string | undefined;
   if (exportFolder) {
+    let exportTmpPath: string | undefined;
     try {
       await IOUtils.makeDirectory(exportFolder, { ignoreExisting: true });
       const exportName = `${exportBaseName(parentItem)}.md`;
       const exportPath = PathUtils.join(exportFolder, exportName);
-      await IOUtils.writeUTF8(exportPath, markdown);
+      exportTmpPath = `${exportPath}.${item.key}.tmp`;
+      await IOUtils.writeUTF8(exportPath, markdown, { tmpPath: exportTmpPath });
       log(`exported ${exportPath}`);
     } catch (e) {
+      if (exportTmpPath) {
+        await IOUtils.remove(exportTmpPath, { ignoreAbsent: true }).catch(
+          () => {},
+        );
+      }
       const message = `Failed to write to export folder: ${(e as Error).message}`;
       Zotero.debug(`${LOG} ${message}`);
       // If the export folder was the only output, the conversion produced
@@ -710,6 +770,30 @@ async function convertAttachmentInner(
         : undefined,
     warning: exportWarning,
   };
+}
+
+/**
+ * Read a PDF and build its upload form. The bytes stay local to this
+ * function: the form's Blob holds its own copy, so once the transport drops
+ * the form after uploading, nothing keeps the PDF in memory.
+ */
+async function readPdfForm(
+  pdfPath: string,
+  filename: string,
+  api: WebApis,
+  remote?: RemotePicField,
+): Promise<{ form: FormData } | { error: string }> {
+  let pdfBytes: Uint8Array;
+  try {
+    pdfBytes = await IOUtils.read(pdfPath);
+  } catch (e) {
+    return { error: `Failed to read PDF: ${(e as Error).message}` };
+  }
+  try {
+    return { form: buildConvertForm(pdfBytes, filename, api, remote) };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
 }
 
 /**
