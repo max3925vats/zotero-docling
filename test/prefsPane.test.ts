@@ -4,6 +4,7 @@ import { buildConvertForm } from "../src/modules/convert";
 import {
   ALL_PREF_KEYS,
   authSecretLabelId,
+  bindPageMarkerToggle,
   migrateLegacyCustomPreset,
 } from "../src/modules/preferenceScript";
 import {
@@ -235,6 +236,78 @@ describe("prefs pane", function () {
           `${k} must be bound`,
         );
       }
+    });
+  });
+
+  describe("page marker prefs (#76)", function () {
+    const PAGE = ["pageMarkers", "pageMarkerFormat"];
+
+    afterEach(function () {
+      for (const k of PAGE) Zotero.Prefs.clear(`${PREFIX}.${k}`, true);
+    });
+
+    it("When the plugin loads, then markers are off and the format has its default", function () {
+      for (const k of PAGE) Zotero.Prefs.clear(`${PREFIX}.${k}`, true);
+      assert.strictEqual(
+        Zotero.Prefs.get(`${PREFIX}.pageMarkers`, true),
+        false,
+      );
+      assert.strictEqual(
+        Zotero.Prefs.get(`${PREFIX}.pageMarkerFormat`, true),
+        "<!-- page {page} -->",
+      );
+    });
+
+    it("are all cleared by Reset", function () {
+      for (const k of PAGE) assert.include(ALL_PREF_KEYS, k);
+    });
+
+    it("are all bound in the pane", async function () {
+      const url = `chrome://${config.addonRef}/content/preferences.xhtml`;
+      const src = await Zotero.File.getContentsFromURLAsync(url);
+      for (const k of PAGE) {
+        assert.include(
+          src,
+          `preference="${config.prefsPrefix}.${k}"`,
+          `${k} must be bound`,
+        );
+      }
+    });
+
+    it("When the checkbox is off, then the format field is disabled, and enabled once it is on", async function () {
+      // Arrange
+      const doc = Zotero.getMainWindow().document;
+      const box = doc.createElementNS(
+        "http://www.w3.org/1999/xhtml",
+        "input",
+      ) as HTMLInputElement;
+      const format = doc.createElementNS(
+        "http://www.w3.org/1999/xhtml",
+        "input",
+      ) as HTMLInputElement;
+      const els: Record<string, HTMLElement> = {
+        "zotero-docling-page-markers": box,
+        "zotero-docling-page-marker-format": format,
+      };
+      const win = {
+        document: { getElementById: (id: string) => els[id] ?? null },
+      } as unknown as Window;
+      setPref("pageMarkers", false);
+
+      // Act
+      const refresh = bindPageMarkerToggle(win);
+
+      // Assert
+      assert.isTrue(format.disabled, "disabled while off");
+      // The checkbox writes its pref after "command" fires.
+      setPref("pageMarkers", true);
+      box.dispatchEvent(new (Zotero.getMainWindow() as any).Event("command"));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.isFalse(format.disabled, "enabled once on");
+      // Reset re-syncs from the pref.
+      setPref("pageMarkers", false);
+      refresh?.();
+      assert.isTrue(format.disabled);
     });
   });
 });

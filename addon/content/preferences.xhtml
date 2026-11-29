@@ -1,7 +1,7 @@
 <linkset>
   <html:link rel="localization" href="__addonRef__-preferences.ftl" />
 </linkset>
-<vbox onload="Zotero.__addonInstance__.hooks.onPrefsEvent('load', { window })">
+<vbox id="zotero-docling-prefs-root">
   <!-- ============================================================ -->
   <!--  Server                                                       -->
   <!-- ============================================================ -->
@@ -162,6 +162,26 @@
       data-l10n-id="pref-exclude-images"
     />
     <description data-l10n-id="pref-exclude-images-help"></description>
+    <checkbox
+      id="zotero-docling-page-markers"
+      preference="pageMarkers"
+      data-l10n-id="pref-page-markers"
+    />
+    <hbox align="center">
+      <html:label
+        for="zotero-docling-page-marker-format"
+        data-l10n-id="pref-page-marker-format"
+        style="min-width: 180px"
+      ></html:label>
+      <html:input
+        type="text"
+        id="zotero-docling-page-marker-format"
+        preference="pageMarkerFormat"
+        placeholder="&lt;!-- page {page} --&gt;"
+        style="flex: 1"
+      ></html:input>
+    </hbox>
+    <description data-l10n-id="pref-page-markers-help"></description>
     <hbox align="center">
       <html:label
         for="zotero-docling-export-folder"

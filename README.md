@@ -11,6 +11,7 @@ the same parent item.
 [![CI](https://img.shields.io/github/actions/workflow/status/max3925vats/zotero-docling/ci.yml?style=flat-square&label=CI)](https://github.com/max3925vats/zotero-docling/actions)
 [![Using Zotero Plugin Template](https://img.shields.io/badge/Using-Zotero%20Plugin%20Template-blue?style=flat-square&logo=github)](https://github.com/windingwind/zotero-plugin-template)
 [![Powered by Docling](https://img.shields.io/badge/Powered%20by-Docling-052FAD?style=flat-square)](https://github.com/docling-project/docling)
+[![Zotero Plugins grade](https://zoteroplugins.org/badge/zotero-docling.svg)](https://zoteroplugins.org/p/zotero-docling)
 
 ---
 
@@ -84,6 +85,8 @@ You need both.
 - **Exclude images** (opt-in): keep the markdown text-and-tables only — each
   figure becomes a tiny placeholder comment instead of megabytes of embedded
   base64 image data. Tick **Exclude images** in **Settings → Output**.
+- **Page numbers** (opt-in): mark where each PDF page starts in the
+  markdown, with the exact page number. See [Page numbers](#page-numbers).
 - **Remove images from existing markdown**: right-click already-converted
   items (or **Tools → Docling: Remove images from markdown…**) to rewrite
   their `.md` attachments in place, swapping every embedded image for a
@@ -295,6 +298,40 @@ megabytes. To slim down existing files without re-converting:
 The image data is gone for good after this — re-convert the PDF if you
 ever need the figures back. Code blocks inside the markdown are left
 untouched.
+
+### Page numbers
+
+Tick **Add page-number markers** in **Settings → Output** to mark where each
+PDF page starts in the markdown. Each marker uses **Marker format**, where
+`{page}` is replaced by the page number; the default is an HTML comment that
+doesn't show when the markdown is rendered:
+
+```markdown
+<!-- page 1 -->
+
+First page text…
+
+<!-- page 2 -->
+```
+
+- The numbers are page positions in the PDF (1, 2, 3, …), not the page
+  numbers printed in a journal. A blank page still gets its marker, so every
+  page appears once and in order.
+- **Cost:** with this on, docling-serve also returns its JSON version of the
+  document, so each response is about twice as large. With embedded images
+  (the default) the images are sent twice.
+- If the plugin can't match docling's page data to the markdown (for
+  example, docling-serve sent no JSON), it writes no page numbers for that
+  file rather than guessing; the reason is in the debug output
+  (**Help → Debug Output Logging**). The rest of the markdown is unchanged.
+  The same applies when a figure or table caption has content on another
+  page, because docling versions before 2.102 number those pages differently.
+- **Limitation:** inside lists, or inline text that runs across a page
+  break, docling places some page breaks late, so a marker can sit a few
+  lines after the true start of its page. The numbers still stay in order.
+- Applies to new conversions and Re-convert. If Advanced JSON sets
+  `md_page_break_placeholder` or `to_formats`, the plugin leaves the
+  markdown as docling-serve returns it.
 
 ---
 

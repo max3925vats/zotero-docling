@@ -43,6 +43,7 @@ import {
 import { type CancelToken } from "../utils/cancel";
 import { batchAbortToken, isStopRequested } from "../utils/batchLock";
 import { getString } from "../utils/locale";
+import { numberPageBreaks, PAGE_BREAK_SENTINEL } from "../utils/pageMarkers";
 
 const LOG = "[zotero-docling]";
 
@@ -167,6 +168,8 @@ export interface ConvertResponse {
   document?: {
     filename?: string;
     md_content?: string;
+    /** DoclingDocument JSON; only requested for page markers (#76). */
+    json_content?: unknown;
   };
   status?:
     | "pending"
@@ -212,6 +215,7 @@ export function buildConvertForm(
   filename: string,
   api: { FormData: typeof FormData; Blob: typeof Blob },
   remote?: RemotePicField,
+  pageMarkers: boolean = pageMarkersActive(),
 ): FormData {
   const form = new api.FormData();
   form.append(
@@ -222,6 +226,13 @@ export function buildConvertForm(
 
   // Always request markdown — that's the whole point of the plugin.
   form.append("to_formats", "md");
+  // Page markers (#76): docling's JSON gives each break's page; the private
+  // sentinel marks where the breaks are in the markdown. Never the user's
+  // format string — the plugin writes that itself.
+  if (pageMarkers) {
+    form.append("to_formats", "json");
+    form.append("md_page_break_placeholder", PAGE_BREAK_SENTINEL);
+  }
   form.append("abort_on_error", "false");
 
   // --- Tier 1: essentials ---
@@ -309,8 +320,8 @@ export function buildConvertForm(
     // The two remote fields are mutually exclusive on the server; if Advanced
     // JSON sets either, drop whatever the UI built for both.
     if (
-      "picture_description_api" in parsed ||
-      "picture_description_custom_config" in parsed
+      jsonSets(parsed, "picture_description_api") ||
+      jsonSets(parsed, "picture_description_custom_config")
     ) {
       form.delete("picture_description_api");
       form.delete("picture_description_custom_config");
@@ -333,25 +344,52 @@ export function buildConvertForm(
 }
 
 /**
- * True when Advanced JSON sets either remote picture-description field. An
- * unparsable value counts as "not set": buildConvertForm reports that error.
+ * True when the Advanced JSON object sets `key`. null counts as "not set",
+ * as buildConvertForm skips null values.
  */
-function advancedJsonSetsRemotePic(): boolean {
+function jsonSets(parsed: Record<string, unknown>, key: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(parsed, key) &&
+    parsed[key] !== null &&
+    parsed[key] !== undefined
+  );
+}
+
+/**
+ * True when Advanced JSON sets any of `keys` (to a value other than null).
+ * An unparsable value counts as "not set": buildConvertForm reports that
+ * error.
+ */
+function advancedJsonSets(...keys: string[]): boolean {
   const raw = String(getPref("advancedJson") ?? "").trim();
   if (!raw) return false;
   try {
     const parsed = JSON.parse(raw);
-    return (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      !Array.isArray(parsed) &&
-      ("picture_description_api" in parsed ||
-        "picture_description_custom_config" in parsed)
-    );
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      return false;
+    return keys.some((k) => jsonSets(parsed, k));
   } catch {
     // Invalid JSON is reported by buildConvertForm; don't report it twice.
     return false;
   }
+}
+
+/** True when Advanced JSON sets either remote picture-description field. */
+function advancedJsonSetsRemotePic(): boolean {
+  return advancedJsonSets(
+    "picture_description_api",
+    "picture_description_custom_config",
+  );
+}
+
+/**
+ * Whether this conversion numbers page breaks (#76): the pref is on and
+ * Advanced JSON doesn't set the placeholder or the output formats itself
+ * (Advanced JSON wins, and then we leave the markdown alone).
+ */
+export function pageMarkersActive(): boolean {
+  if (!((getPref("pageMarkers") ?? false) as boolean)) return false;
+  return !advancedJsonSets("md_page_break_placeholder", "to_formats");
 }
 
 /** Status tags applied to the PARENT item after a batch of conversions. */
@@ -592,7 +630,11 @@ async function convertAttachmentInner(
   }
 
   // --- 5. Read bytes + build form ---
-  const read = await readPdfForm(pdfPath, filename, api, remote);
+  // Decide page markers once, so the request and the post-processing agree
+  // even if the prefs change while the conversion runs.
+  const pageMarkers = pageMarkersActive();
+  const markerFormat = pageMarkers ? pageMarkerFormat() : "";
+  const read = await readPdfForm(pdfPath, filename, api, remote, pageMarkers);
   if ("error" in read) return { status: "error", message: read.error };
   const payload: UploadPayload = { form: read.form };
 
@@ -643,7 +685,19 @@ async function convertAttachmentInner(
   // catch it — normalise to null for the helpers below.
   const parentItem = Zotero.Items.get(parentItemID) || null;
   const fm = addFrontmatter ? buildFrontmatter(parentItem) : "";
-  const body = fm ? stripExistingFrontmatter(rawMarkdown) : rawMarkdown;
+  let body = fm ? stripExistingFrontmatter(rawMarkdown) : rawMarkdown;
+  // Page markers (#76) go into the body, so frontmatter stays first.
+  if (pageMarkers) {
+    body = applyPageMarkers(
+      body,
+      data.document?.json_content,
+      markerFormat,
+      filename,
+    );
+  }
+  // The DoclingDocument JSON can be as large as the markdown (embedded images
+  // included): drop it before the file writes below. It is never saved.
+  if (data.document) delete data.document.json_content;
   const markdown = fm ? `${fm}\n${body}` : body;
 
   // --- 8. Resolve output destinations ---
@@ -781,7 +835,8 @@ async function readPdfForm(
   pdfPath: string,
   filename: string,
   api: WebApis,
-  remote?: RemotePicField,
+  remote: RemotePicField | undefined,
+  pageMarkers: boolean,
 ): Promise<{ form: FormData } | { error: string }> {
   let pdfBytes: Uint8Array;
   try {
@@ -790,9 +845,54 @@ async function readPdfForm(
     return { error: `Failed to read PDF: ${(e as Error).message}` };
   }
   try {
-    return { form: buildConvertForm(pdfBytes, filename, api, remote) };
+    return {
+      form: buildConvertForm(pdfBytes, filename, api, remote, pageMarkers),
+    };
   } catch (e) {
     return { error: (e as Error).message };
+  }
+}
+
+const DEFAULT_PAGE_MARKER_FORMAT = "<!-- page {page} -->";
+
+/** The marker format pref; an empty one falls back to the default. */
+function pageMarkerFormat(): string {
+  const raw = String(getPref("pageMarkerFormat") ?? "");
+  return raw.trim() ? raw : DEFAULT_PAGE_MARKER_FORMAT;
+}
+
+/**
+ * Replace docling's page-break sentinels with page markers. Never fails a
+ * conversion, and never writes a page number it can't be sure of: if the
+ * JSON is missing or doesn't match the markdown, the sentinels are removed,
+ * no page numbers are written, and a warning goes to the debug output.
+ */
+function applyPageMarkers(
+  md: string,
+  jsonContent: unknown,
+  format: string,
+  filename: string,
+): string {
+  try {
+    const res = numberPageBreaks(md, jsonContent, format);
+    if (!res.exact) {
+      const why =
+        jsonContent === undefined || jsonContent === null
+          ? "docling-serve returned no DoclingDocument JSON"
+          : res.breaks === null
+            ? "docling-serve's DoclingDocument JSON couldn't be read"
+            : res.captionSpansPages
+              ? "a caption's content spans pages, which older docling versions number differently"
+              : `the markdown has ${res.sentinels} page breaks but the JSON has ${res.breaks}`;
+      log(
+        `page markers: no page numbers written for ${filename}, rather than guess: ${why}`,
+      );
+    }
+    return res.markdown;
+  } catch (e) {
+    // Not expected (the helpers don't throw); keep the text, drop sentinels.
+    log(`page markers: skipped for ${filename} (${(e as Error).message})`);
+    return md.split(PAGE_BREAK_SENTINEL).join("");
   }
 }
 

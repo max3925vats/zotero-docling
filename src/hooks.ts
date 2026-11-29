@@ -156,6 +156,9 @@ function registerPrefsPane(): void {
   Zotero.PreferencePanes.register({
     pluginID: addon.data.config.addonID,
     src: rootURI + "content/preferences.xhtml",
+    // Calls onPrefsEvent("load") once the pane is inserted. Replaces an
+    // inline onload= handler, which Zotero 11's CSP blocks.
+    scripts: [rootURI + "content/scripts/prefsPane.js"],
     label: getString("pref-pane-label"),
     image: `chrome://${addon.data.config.addonRef}/content/icons/favicon.png`,
   });

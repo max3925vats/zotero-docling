@@ -20,6 +20,12 @@ pref("tableMode", "accurate"); // table_mode: "accurate" | "fast"
 // inline); true → "placeholder" (each image becomes a tiny <!-- image -->
 // comment, so the .md keeps text and tables only).
 pref("excludeImages", false);
+// Page-number markers (#76). Off by default. When on, docling-serve is also
+// asked for its JSON (to_formats=json) and a private page-break placeholder,
+// and the plugin writes the exact PDF page number at each page start using
+// pageMarkerFormat ({page} = PDF page number). Roughly doubles the response.
+pref("pageMarkers", false);
+pref("pageMarkerFormat", "<!-- page {page} -->");
 
 // Tier 2: enrichments
 pref("doFormulaEnrichment", false); // do_formula_enrichment
