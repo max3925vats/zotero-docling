@@ -6,3 +6,4 @@ package-lock.json
 yarn.lock
 pnpm-lock.yaml
 test/fixtures/page-markers
+site
