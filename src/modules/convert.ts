@@ -9,8 +9,7 @@
 import { getPref, setPref } from "../utils/prefs";
 import {
   hasMarkdownChild,
-  getLocalFilePath,
-  isConvertiblePdf,
+  convertiblePdfPath,
   mdNameForPdf,
   findMatchingMdChild,
   trashItem,
@@ -20,9 +19,31 @@ import {
   stripExistingFrontmatter,
 } from "../utils/frontmatter";
 import { withDbLock } from "../utils/dbLock";
-import { enrichServerError } from "../utils/serverErrorHints";
-import { toast } from "./ui";
+import {
+  enrichRemotePicError,
+  enrichServerError,
+} from "../utils/serverErrorHints";
+import { buildAuthHeader } from "./credentials";
+import { fetchConvertResult, timeoutMs, type UploadPayload } from "./transport";
 import { RequestTimeoutError, withRequestTimeout } from "../utils/timeout";
+import {
+  getSecret,
+  providerKeyName,
+  secretsReady,
+  secretWritesSettled,
+} from "../utils/secrets";
+import {
+  buildRemotePicField,
+  readRemoteSettings,
+  remotePicEnabled,
+  resolveRemoteMode,
+  validateRemoteSettings,
+  type RemotePicField,
+} from "./remotePictureApi";
+import { type CancelToken } from "../utils/cancel";
+import { batchAbortToken, isStopRequested } from "../utils/batchLock";
+import { getString } from "../utils/locale";
+import { numberPageBreaks, PAGE_BREAK_SENTINEL } from "../utils/pageMarkers";
 
 const LOG = "[zotero-docling]";
 
@@ -45,64 +66,15 @@ function log(...args: unknown[]): void {
 }
 
 /**
- * Build the auth header(s) to send with every request based on the configured
- * `authScheme` pref. Returns an empty object when scheme is "none" (the default).
- *
- * Wire format:
- *   - bearer:  Authorization: Bearer <token>
- *   - basic:   Authorization: Basic <base64(username:password)>
- *   - custom:  <header-name>: <header-value>  (single header, v1)
- *
- * The `Zotero.Prefs` store is plain text inside the user's profile — surface
- * this in the prefs help and SECURITY.md rather than pretending it's secure.
+ * Make sure the secrets cache is loaded and holds the latest edits. A broken
+ * login manager must not stop conversions: log it and carry on without the
+ * stored secrets (the legacy authSecret pref still works as a fallback).
  */
-/** UTF-8 bytes of a string (lone surrogates become U+FFFD, never a throw). */
-function utf8Bytes(s: string): Uint8Array | number[] {
-  const Encoder = (globalThis as any).TextEncoder;
-  if (Encoder) return new Encoder().encode(s);
-  // Sandbox without TextEncoder: same result via encodeURIComponent.
-  const safe = s.replace(
-    /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g,
-    "\ufffd",
+async function settleSecrets(): Promise<void> {
+  await secretsReady().catch((e: unknown) =>
+    log(`couldn't read saved credentials: ${(e as Error).message}`),
   );
-  return Array.from(
-    encodeURIComponent(safe).replace(/%([0-9A-F]{2})/g, (_, h) =>
-      String.fromCharCode(parseInt(h, 16)),
-    ),
-  ).map((c) => c.charCodeAt(0));
-}
-
-export function buildAuthHeader(): Record<string, string> {
-  const scheme = ((getPref("authScheme") ?? "none") as string).toLowerCase();
-  if (scheme === "none" || scheme === "") return {};
-
-  if (scheme === "bearer") {
-    const token = ((getPref("authSecret") as string) ?? "").trim();
-    if (!token) return {};
-    return { Authorization: `Bearer ${token}` };
-  }
-
-  if (scheme === "basic") {
-    const user = ((getPref("authUsername") as string) ?? "").trim();
-    const pass = (getPref("authSecret") as string) ?? "";
-    if (!user && !pass) return {};
-    // Basic auth is base64 of the UTF-8 bytes. btoa() only takes Latin-1, so
-    // non-ASCII credentials (é, €, ...) were mis-encoded or threw outright.
-    const bytes = utf8Bytes(`${user}:${pass}`);
-    let latin1 = "";
-    for (const b of bytes) latin1 += String.fromCharCode(b);
-    const encoded = (globalThis as any).btoa(latin1);
-    return { Authorization: `Basic ${encoded}` };
-  }
-
-  if (scheme === "custom") {
-    const name = ((getPref("authHeaderName") as string) ?? "").trim();
-    const value = ((getPref("authSecret") as string) ?? "").trim();
-    if (!name || !value) return {};
-    return { [name]: value };
-  }
-
-  return {};
+  await secretWritesSettled();
 }
 
 // Test seam: in-Zotero tests swap `fetch` for a scripted stand-in for
@@ -158,6 +130,8 @@ export function getWebApis(): {
   };
 }
 
+export type WebApis = ReturnType<typeof getWebApis>;
+
 export type ConvertResult =
   | {
       status: "ok";
@@ -187,13 +161,15 @@ export type ConvertResult =
 const inFlightItems = new Set<number>();
 
 /** docling-serve response envelope (subset we read). */
-interface ConvertResponse {
+export interface ConvertResponse {
   /** FastAPI request errors (e.g. 422): a message or a list of {msg};
    *  proxies and custom handlers sometimes send an object. */
   detail?: unknown;
   document?: {
     filename?: string;
     md_content?: string;
+    /** DoclingDocument JSON; only requested for page markers (#76). */
+    json_content?: unknown;
   };
   status?:
     | "pending"
@@ -211,6 +187,22 @@ interface ConvertResponse {
 }
 
 /**
+ * The preset name to send for a preset menu. "Custom…" ("__custom__") means
+ * "use the typed name"; with nothing typed we send no preset at all (the
+ * server's default) rather than the placeholder (audit M10). Any other value
+ * — a known preset, or a custom name saved by an older version — is sent
+ * as-is.
+ */
+function resolvePreset(
+  menuKey: "vlmPreset" | "pictureDescriptionPreset",
+  customKey: "vlmPresetCustom" | "pictureDescriptionPresetCustom",
+): string {
+  const value = ((getPref(menuKey) as string) ?? "default").trim();
+  if (value !== "__custom__") return value;
+  return ((getPref(customKey) as string) ?? "").trim();
+}
+
+/**
  * Build the multipart body for POST /v1/convert/file by reading all relevant
  * prefs and turning them into flat form fields. The `advancedJson` pref is
  * merged last, so it overrides anything else.
@@ -222,6 +214,8 @@ export function buildConvertForm(
   pdfBytes: Uint8Array,
   filename: string,
   api: { FormData: typeof FormData; Blob: typeof Blob },
+  remote?: RemotePicField,
+  pageMarkers: boolean = pageMarkersActive(),
 ): FormData {
   const form = new api.FormData();
   form.append(
@@ -232,6 +226,13 @@ export function buildConvertForm(
 
   // Always request markdown — that's the whole point of the plugin.
   form.append("to_formats", "md");
+  // Page markers (#76): docling's JSON gives each break's page; the private
+  // sentinel marks where the breaks are in the markdown. Never the user's
+  // format string — the plugin writes that itself.
+  if (pageMarkers) {
+    form.append("to_formats", "json");
+    form.append("md_page_break_placeholder", PAGE_BREAK_SENTINEL);
+  }
   form.append("abort_on_error", "false");
 
   // --- Tier 1: essentials ---
@@ -273,9 +274,14 @@ export function buildConvertForm(
   const vlmPreset = resolvePreset("vlmPreset", "vlmPresetCustom");
   if (vlmPreset) form.append("vlm_pipeline_preset", vlmPreset);
 
-  const doPicDesc = (getPref("doPictureDescription") ?? false) as boolean;
+  // A remote vision API (#17) replaces the local preset: docling-serve calls
+  // the provider itself, so description must be on and no preset is sent.
+  const doPicDesc =
+    !!remote || ((getPref("doPictureDescription") ?? false) as boolean);
   form.append("do_picture_description", String(doPicDesc));
-  if (doPicDesc) {
+  if (remote) {
+    form.append(remote.name, remote.value);
+  } else if (doPicDesc) {
     const picPreset = resolvePreset(
       "pictureDescriptionPreset",
       "pictureDescriptionPresetCustom",
@@ -311,6 +317,15 @@ export function buildConvertForm(
     ) {
       throw new Error("advancedJson must be a JSON object");
     }
+    // The two remote fields are mutually exclusive on the server; if Advanced
+    // JSON sets either, drop whatever the UI built for both.
+    if (
+      jsonSets(parsed, "picture_description_api") ||
+      jsonSets(parsed, "picture_description_custom_config")
+    ) {
+      form.delete("picture_description_api");
+      form.delete("picture_description_custom_config");
+    }
     for (const [key, value] of Object.entries(parsed)) {
       if (value === null || value === undefined) continue;
       // Remove any earlier value we set for this key so advanced wins.
@@ -328,11 +343,62 @@ export function buildConvertForm(
   return form;
 }
 
+/**
+ * True when the Advanced JSON object sets `key`. null counts as "not set",
+ * as buildConvertForm skips null values.
+ */
+function jsonSets(parsed: Record<string, unknown>, key: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(parsed, key) &&
+    parsed[key] !== null &&
+    parsed[key] !== undefined
+  );
+}
+
+/**
+ * True when Advanced JSON sets any of `keys` (to a value other than null).
+ * An unparsable value counts as "not set": buildConvertForm reports that
+ * error.
+ */
+function advancedJsonSets(...keys: string[]): boolean {
+  const raw = String(getPref("advancedJson") ?? "").trim();
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      return false;
+    return keys.some((k) => jsonSets(parsed, k));
+  } catch {
+    // Invalid JSON is reported by buildConvertForm; don't report it twice.
+    return false;
+  }
+}
+
+/** True when Advanced JSON sets either remote picture-description field. */
+function advancedJsonSetsRemotePic(): boolean {
+  return advancedJsonSets(
+    "picture_description_api",
+    "picture_description_custom_config",
+  );
+}
+
+/**
+ * Whether this conversion numbers page breaks (#76): the pref is on and
+ * Advanced JSON doesn't set the placeholder or the output formats itself
+ * (Advanced JSON wins, and then we leave the markdown alone).
+ */
+export function pageMarkersActive(): boolean {
+  if (!((getPref("pageMarkers") ?? false) as boolean)) return false;
+  return !advancedJsonSets("md_page_break_placeholder", "to_formats");
+}
+
 /** Status tags applied to the PARENT item after a batch of conversions. */
 const TAG_DONE = "docling/done";
 const TAG_INCOMPLETE = "docling/incomplete";
 const TAG_ERROR = "docling/error";
 const ALL_STATUS_TAGS = [TAG_DONE, TAG_INCOMPLETE, TAG_ERROR];
+/** Parents saved per status-tag transaction. */
+const STATUS_TAG_CHUNK = 50;
 
 /**
  * Aggregate a batch of (item, result) pairs by parent item and apply exactly
@@ -345,6 +411,12 @@ const ALL_STATUS_TAGS = [TAG_DONE, TAG_INCOMPLETE, TAG_ERROR];
  *   - some OK + some errors     → docling/incomplete
  *   - all errors (no OK)        → docling/error
  *   - all skipped               → no change
+ *
+ * Parents are saved in one transaction per STATUS_TAG_CHUNK rather than one
+ * each, so a large batch doesn't end with hundreds of transactions in a row.
+ * Parents that already carry exactly the right tag aren't saved at all. If a
+ * chunk's transaction fails, its parents are retried one at a time so one
+ * bad item can't cost the rest their tags.
  */
 export async function applyStatusTagsToParents(
   results: Array<{ item: Zotero.Item; result: ConvertResult }>,
@@ -366,28 +438,56 @@ export async function applyStatusTagsToParents(
     perParent.set(parentID as number, s);
   }
 
+  const updates: Array<{ parent: Zotero.Item; tag: string }> = [];
   for (const [parentID, s] of perParent) {
     if (s.ok === 0 && s.error === 0) continue; // all-skipped — leave existing tag
     const tag =
       s.error === 0 ? TAG_DONE : s.ok === 0 ? TAG_ERROR : TAG_INCOMPLETE;
+    const parent = Zotero.Items.get(parentID);
+    if (!parent) continue;
+    const current = ALL_STATUS_TAGS.filter((t) => parent.hasTag(t));
+    if (current.length === 1 && current[0] === tag) continue; // already right
+    updates.push({ parent, tag });
+  }
+
+  const retag = ({ parent, tag }: { parent: Zotero.Item; tag: string }) => {
+    for (const t of ALL_STATUS_TAGS) parent.removeTag(t);
+    parent.addTag(tag, 0);
+  };
+
+  for (let i = 0; i < updates.length; i += STATUS_TAG_CHUNK) {
+    const chunk = updates.slice(i, i + STATUS_TAG_CHUNK);
     try {
-      const parent = Zotero.Items.get(parentID);
-      if (!parent) continue;
-      await withDbLock(async () => {
-        for (const t of ALL_STATUS_TAGS) parent.removeTag(t);
-        parent.addTag(tag, 0);
-        await parent.saveTx();
-      });
+      await withDbLock(() =>
+        Zotero.DB.executeTransaction(async () => {
+          for (const u of chunk) {
+            retag(u);
+            await u.parent.save();
+          }
+        }),
+      );
     } catch (e) {
       Zotero.debug(
-        `${LOG} applyStatusTags parent=${parentID} failed (non-fatal): ${(e as Error).message}`,
+        `${LOG} applyStatusTags chunk failed, retrying one by one: ${(e as Error).message}`,
       );
+      for (const u of chunk) {
+        try {
+          await withDbLock(async () => {
+            retag(u);
+            await u.parent.saveTx();
+          });
+        } catch (err) {
+          Zotero.debug(
+            `${LOG} applyStatusTags parent=${u.parent.id} failed (non-fatal): ${(err as Error).message}`,
+          );
+        }
+      }
     }
   }
 }
 
 /** Concise "errors[]" rendering for surfacing in toasts and logs. */
-function formatServerErrors(data: ConvertResponse): string {
+export function formatServerErrors(data: ConvertResponse): string {
   const parts = (data.errors ?? [])
     .map((e) => e?.error_message ?? JSON.stringify(e))
     .filter(Boolean);
@@ -407,376 +507,18 @@ function formatServerErrors(data: ConvertResponse): string {
   return parts.join(" | ") || `status="${data.status ?? "unknown"}"`;
 }
 
-// ---------------------------------------------------------------------------
-//  Talk to docling-serve — sync or async transport
-// ---------------------------------------------------------------------------
-
-type FetchOutcome =
-  { ok: true; data: ConvertResponse } | { ok: false; message: string };
-
-interface TaskStatusResponse {
-  task_id?: string;
-  task_status?:
-    | "pending"
-    | "started"
-    | "success"
-    | "partial_success"
-    | "failure"
-    | "skipped";
-  task_position?: number | null;
-  error_message?: string | null;
-}
-
-/** Build the response label "HTTP 504 Gateway Timeout" for a Response. */
-function httpLabelOf(r: Response): string {
-  return r.statusText ? `HTTP ${r.status} ${r.statusText}` : `HTTP ${r.status}`;
-}
-
-/**
- * The preset name to send for a preset menu. "Custom…" ("__custom__") means
- * "use the typed name"; with nothing typed we send no preset at all (the
- * server's default) rather than the placeholder (audit M10). Any other value
- * — a known preset, or a custom name saved by an older version — is sent
- * as-is.
- */
-function resolvePreset(
-  menuKey: "vlmPreset" | "pictureDescriptionPreset",
-  customKey: "vlmPresetCustom" | "pictureDescriptionPresetCustom",
-): string {
-  const value = ((getPref(menuKey) as string) ?? "default").trim();
-  if (value !== "__custom__") return value;
-  return ((getPref(customKey) as string) ?? "").trim();
-}
-
-/**
- * Async max wait in ms. 0 means no limit: docling-serve can't cancel a task,
- * so giving up client-side only orphans it, and some users would rather the
- * plugin wait as long as the server works (README, commit 4ba5ace). Unset
- * or invalid values get the 240-minute default; the maximum is 1440.
- */
-export function asyncMaxWaitMs(raw: unknown): number {
-  const n = Number(raw);
-  if (raw === undefined || raw === null || raw === "") return 240 * 60_000;
-  if (!Number.isFinite(n) || n < 0) return 240 * 60_000;
-  if (n === 0) return Infinity;
-  return Math.min(1440, Math.max(1, n)) * 60_000;
-}
-
-/**
- * Read a timeout pref as milliseconds. Non-numeric or non-positive values
- * fall back to the shipped default rather than disabling the timeout.
- */
-function timeoutMs(
-  key:
-    | "healthTimeoutSec"
-    | "pollTimeoutSec"
-    | "asyncUploadTimeoutMin"
-    | "asyncResultTimeoutMin"
-    | "syncTimeoutMin",
-  fallback: number,
-): number {
-  const n = Number(getPref(key));
-  const value = Number.isFinite(n) && n > 0 ? n : fallback;
-  // setTimeout treats anything above 2^31-1 ms (~24.8 days) as 0, which
-  // would make every request "time out" at once.
-  return Math.min(value * (key.endsWith("Sec") ? 1000 : 60_000), 2_147_483_647);
-}
-
-/** User-facing message for a failed request: timeout vs. unreachable. */
-function requestFailureMessage(
-  e: unknown,
-  what: string,
-  settingLabel: string,
-): string {
-  if (e instanceof RequestTimeoutError) {
-    // A timeout stops the waiting, not the work: docling-serve has no cancel
-    // API, so say so rather than imply the conversion was stopped.
-    return `${e.message} ${what} — docling-serve may still be processing this PDF (Settings → Advanced → Timeouts → ${settingLabel})`;
-  }
-  return "Server not reachable";
-}
-
-/** Parse a response as JSON. On non-2xx with no JSON body, return the HTTP label. */
-async function parseConvertResponse(r: Response): Promise<FetchOutcome> {
-  const label = httpLabelOf(r);
-  let data: ConvertResponse = {};
-  let raw = "";
-  try {
-    raw = await r.text();
-    if (raw) data = JSON.parse(raw) as ConvertResponse;
-  } catch {
-    if (!r.ok) return { ok: false, message: label };
-    return {
-      ok: false,
-      message: `Non-JSON response (${label}): ${raw.slice(0, 200)}`,
-    };
-  }
-  if (!r.ok) {
-    const errs = formatServerErrors(data);
-    const hasDetail = errs && !errs.startsWith("status=");
-    const raw = hasDetail ? `${label}: ${errs}` : label;
-    return { ok: false, message: enrichServerError(raw) };
-  }
-  return { ok: true, data };
-}
-
-/** Sync transport: POST + immediate response. */
-async function fetchConvertResultSync(
-  serverUrl: string,
-  form: FormData,
-  api: ReturnType<typeof getWebApis>,
-): Promise<FetchOutcome> {
-  try {
-    return await withRequestTimeout(
-      timeoutMs("syncTimeoutMin", 10),
-      async (signal) => {
-        const response = await api.fetch(`${serverUrl}/v1/convert/file`, {
-          method: "POST",
-          body: form,
-          headers: buildAuthHeader(),
-          signal,
-        });
-        return parseConvertResponse(response);
-      },
-      api.AbortController,
-    );
-  } catch (e) {
-    Zotero.debug(`${LOG} sync fetch failed: ${(e as Error).message}`);
-    return {
-      ok: false,
-      message: requestFailureMessage(
-        e,
-        "waiting for the conversion",
-        "Sync conversion",
-      ),
-    };
-  }
-}
-
-/** Plain sleep — no abort plumbing (see file header note on cancel). */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * Async transport: submit job → poll status → fetch result.
- * Avoids upstream proxy/gateway timeouts on long VLM conversions.
- */
-async function fetchConvertResultAsync(
-  serverUrl: string,
-  form: FormData,
-  api: ReturnType<typeof getWebApis>,
-): Promise<FetchOutcome> {
-  const pollSec = Math.max(
-    1,
-    Number(getPref("asyncPollIntervalSec") ?? 5) || 5,
-  );
-  // Absolute client-side wait ceiling. Does NOT cancel the server-side task
-  // (no upstream cancel API; see file header). Bounded [1, 1440] minutes; the
-  // pref UI also clamps these.
-  const maxWaitMs = asyncMaxWaitMs(getPref("asyncMaxWaitMin"));
-
-  // 1. Submit
-  const authHeaders = buildAuthHeader();
-  let submitBody: TaskStatusResponse;
-  try {
-    const submitted = await withRequestTimeout(
-      timeoutMs("asyncUploadTimeoutMin", 5),
-      async (signal) => {
-        const r = await api.fetch(`${serverUrl}/v1/convert/file/async`, {
-          method: "POST",
-          body: form,
-          headers: authHeaders,
-          signal,
-        });
-        if (!r.ok) {
-          // Include the server's reason (e.g. a 422 for an option set in
-          // Advanced JSON), not just the status line.
-          const outcome = await parseConvertResponse(r);
-          return { label: outcome.ok ? httpLabelOf(r) : outcome.message };
-        }
-        return {
-          body: (await r.json().catch(() => ({}))) as TaskStatusResponse,
-        };
-      },
-      api.AbortController,
-    );
-    if ("label" in submitted) {
-      return { ok: false, message: `Submit ${submitted.label}` };
-    }
-    submitBody = submitted.body;
-  } catch (e) {
-    Zotero.debug(`${LOG} async submit failed: ${(e as Error).message}`);
-    return {
-      ok: false,
-      message: requestFailureMessage(e, "uploading the PDF", "Async upload"),
-    };
-  }
-  const taskId = submitBody.task_id;
-  if (!taskId) {
-    return { ok: false, message: "Async submit returned no task_id" };
-  }
-  log(`async task submitted id=${taskId}`);
-
-  // 2. Poll until terminal or the client-side wait ceiling expires.
-  //
-  // Two safety nets, neither of which is a server-side cancel (still blocked
-  // upstream on docling-serve#447/#401, see README "Known limitations"):
-  //
-  //   (a) `asyncMaxWaitMin` is an absolute ceiling on how long we'll keep
-  //       polling for one task. When exceeded we return — the server-side
-  //       task may still be running, but we stop spinning client-side.
-  //   (b) `consecutiveFailures` escalates: a Zotero.debug warning at 3
-  //       failures, and a single toast at 10. Gives users a fast feedback
-  //       loop when docling-serve dies mid-task, instead of appearing hung.
-  const startedAt = Date.now();
-  let consecutiveFailures = 0;
-  let unresponsiveToastShown = false;
-  while (true) {
-    await sleep(pollSec * 1000);
-
-    if (Date.now() - startedAt > maxWaitMs) {
-      return {
-        ok: false,
-        message: `Async task exceeded maxWait (${maxWaitMs / 60_000} min) — server-side task may still be running`,
-      };
-    }
-
-    let poll:
-      { ok: false; label: string } | { ok: true; status: TaskStatusResponse };
-    try {
-      poll = await withRequestTimeout(
-        timeoutMs("pollTimeoutSec", 30),
-        async (signal) => {
-          const r = await api.fetch(`${serverUrl}/v1/status/poll/${taskId}`, {
-            headers: authHeaders,
-            signal,
-          });
-          if (!r.ok) {
-            // 5xx/429 from a proxy or a busy server are usually transient:
-            // throw so the catch below counts a failed poll and keeps going
-            // (bounded by the max-wait ceiling). Other errors (404 = task
-            // unknown) are final.
-            if (r.status >= 500 || r.status === 429) {
-              throw new Error(`Poll ${httpLabelOf(r)}`);
-            }
-            return { ok: false as const, label: httpLabelOf(r) };
-          }
-          const raw = await r.text();
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(raw);
-          } catch {
-            parsed = undefined;
-          }
-          // e.g. a proxy's HTML login page, or `null` — used to poll silently
-          // for hours (or crash); now a failed poll.
-          if (!parsed || typeof parsed !== "object") {
-            throw new Error("Poll returned an unexpected (non-JSON) response");
-          }
-          return { ok: true as const, status: parsed as TaskStatusResponse };
-        },
-        api.AbortController,
-      );
-      consecutiveFailures = 0;
-    } catch (e) {
-      // A poll that times out counts as one failed poll, like a network blip.
-      consecutiveFailures++;
-      Zotero.debug(
-        `${LOG} async poll failed (${consecutiveFailures} consecutive): ${(e as Error).message}`,
-      );
-      if (consecutiveFailures === 3) {
-        Zotero.debug(
-          `${LOG} async poll failing repeatedly — task=${taskId} (will surface a toast at 10)`,
-        );
-      }
-      if (consecutiveFailures >= 10 && !unresponsiveToastShown) {
-        unresponsiveToastShown = true;
-        try {
-          toast(
-            "Docling",
-            "docling-serve appears unresponsive — async task may have failed",
-            false,
-          );
-        } catch {
-          /* toast helpers may fail during shutdown — best-effort */
-        }
-      }
-      // Keep polling until the maxWait ceiling above; transient blips often
-      // recover within a few seconds.
-      continue;
-    }
-    if (!poll.ok) {
-      return { ok: false, message: `Poll ${poll.label}` };
-    }
-    const status = poll.status;
-    const s = status.task_status;
-    if (s === "success" || s === "partial_success") break;
-    if (s === "failure") {
-      return {
-        ok: false,
-        message: status.error_message
-          ? `Async task failed: ${status.error_message}`
-          : "Async task failed",
-      };
-    }
-    if (s === "skipped") {
-      return { ok: false, message: "Async task skipped by server" };
-    }
-    // pending / started / undefined → keep polling
-  }
-
-  // 3. Fetch result
-  try {
-    return await withRequestTimeout(
-      timeoutMs("asyncResultTimeoutMin", 10),
-      async (signal) => {
-        const r = await api.fetch(`${serverUrl}/v1/result/${taskId}`, {
-          headers: authHeaders,
-          signal,
-        });
-        return parseConvertResponse(r);
-      },
-      api.AbortController,
-    );
-  } catch (e) {
-    Zotero.debug(`${LOG} async result fetch failed: ${(e as Error).message}`);
-    return {
-      ok: false,
-      message:
-        e instanceof RequestTimeoutError
-          ? requestFailureMessage(
-              e,
-              "downloading the result",
-              "Async result download",
-            )
-          : "Server not reachable while fetching result",
-    };
-  }
-}
-
-/** Dispatch to sync or async transport based on the useAsyncEndpoint pref. */
-async function fetchConvertResult(
-  serverUrl: string,
-  form: FormData,
-  api: ReturnType<typeof getWebApis>,
-): Promise<FetchOutcome> {
-  const useAsync = (getPref("useAsyncEndpoint") ?? false) as boolean;
-  log(`transport=${useAsync ? "async" : "sync"}`);
-  return useAsync
-    ? fetchConvertResultAsync(serverUrl, form, api)
-    : fetchConvertResultSync(serverUrl, form, api);
-}
-
 /**
  * Convert a single PDF attachment item.
  * Caller is responsible for any UI feedback AND for applying status tags
  * (call `applyStatusTagsToParents` after a batch) — this function only
  * returns the per-attachment result.
+ *
+ * `cancel` (the batch's abort token) stops the client-side wait and skips
+ * every write to Zotero; the result is then "skipped" with its reason.
  */
 export async function convertAttachment(
   item: Zotero.Item,
-  options?: { force?: boolean },
+  options?: { force?: boolean; cancel?: CancelToken },
 ): Promise<ConvertResult> {
   // Dedupe: if a conversion for this exact attachment is already running
   // somewhere, skip the duplicate rather than queueing a second one.
@@ -791,26 +533,48 @@ export async function convertAttachment(
   }
 }
 
+/**
+ * Convert one PDF of `owner`'s running batch, or skip it if that batch was
+ * told to stop before this PDF started. Shared by the menu and auto-convert
+ * batches.
+ */
+export async function convertOrSkip(
+  item: Zotero.Item,
+  owner: "menu" | "auto-convert",
+  force = false,
+): Promise<ConvertResult> {
+  // Stop sending new PDFs once shutdown has begun (audit M7).
+  if (!addon.data.alive) {
+    return { status: "skipped", reason: "Plugin is shutting down" };
+  }
+  if (isStopRequested(owner)) {
+    return { status: "skipped", reason: getString("batch-stopped-reason") };
+  }
+  return convertAttachment(item, { force, cancel: batchAbortToken() });
+}
+
 async function convertAttachmentInner(
   item: Zotero.Item,
-  options?: { force?: boolean },
+  options?: { force?: boolean; cancel?: CancelToken },
 ): Promise<ConvertResult> {
+  // The auth secret lives in the login manager; make sure it is loaded.
+  await settleSecrets();
   const force = options?.force ?? false;
+  const cancel = options?.cancel;
+  if (cancel?.cancelled) {
+    return { status: "skipped", reason: cancel.reason ?? "Cancelled" };
+  }
 
-  // --- 1. Guard checks ---
-  if (!(await isConvertiblePdf(item))) {
+  // --- 1–2. Guard checks + local file (needed early for the filename-aware
+  // skip), with one existence check ---
+  const pdfPath = await convertiblePdfPath(item);
+  if (!pdfPath) {
     return {
       status: "skipped",
       reason: "Not a locally-stored PDF attachment with a parent item",
     };
   }
   const parentItemID = item.parentItemID as number;
-
-  // --- 2. Resolve local file (needed early for the filename-aware skip) ---
-  const pdfPath = await getLocalFilePath(item);
-  if (!pdfPath) {
-    return { status: "error", message: "PDF file not available locally" };
-  }
   const filename = PathUtils.filename(pdfPath);
 
   // --- 3. Skip-if-exists ---
@@ -832,18 +596,7 @@ async function convertAttachmentInner(
   // their existing markdown (audit H3).
   const previousMd = force ? findMatchingMdChild(parentItemID, filename) : null;
 
-  // --- 4. Read bytes ---
-  let pdfBytes: Uint8Array;
-  try {
-    pdfBytes = await IOUtils.read(pdfPath);
-  } catch (e) {
-    return {
-      status: "error",
-      message: `Failed to read PDF: ${(e as Error).message}`,
-    };
-  }
-
-  // --- 5. Build form + POST ---
+  // --- 4. Resolve the server ---
   const normalizedUrl = normalizeServerUrl(
     (getPref("serverUrl") as string) ?? "",
   );
@@ -852,25 +605,59 @@ async function convertAttachmentInner(
   }
   const serverUrl = normalizedUrl.url;
 
-  let api: ReturnType<typeof getWebApis>;
+  let api: WebApis;
   try {
     api = getWebApis();
   } catch (e) {
     return { status: "error", message: (e as Error).message };
   }
 
-  let form: FormData;
-  try {
-    form = buildConvertForm(pdfBytes, filename, api);
-  } catch (e) {
-    return { status: "error", message: (e as Error).message };
+  let remote: RemotePicField | undefined;
+  const settings = remotePicEnabled() ? readRemoteSettings() : null;
+  if (settings) {
+    // Each provider has its own key slot, so switching provider never sends
+    // the previous provider's key.
+    const key = getSecret(providerKeyName(settings.provider));
+    // Advanced JSON that supplies the field itself overrides what we'd build,
+    // so incomplete UI settings mustn't block the conversion.
+    const invalid = advancedJsonSetsRemotePic()
+      ? null
+      : validateRemoteSettings(settings, key);
+    if (invalid) return { status: "error", message: invalid };
+    const mode = await resolveRemoteMode(serverUrl, api);
+    log(`remote picture API mode=${mode} provider=${settings.provider}`);
+    remote = buildRemotePicField(mode, settings, key);
   }
+
+  // --- 5. Read bytes + build form ---
+  // Decide page markers once, so the request and the post-processing agree
+  // even if the prefs change while the conversion runs.
+  const pageMarkers = pageMarkersActive();
+  const markerFormat = pageMarkers ? pageMarkerFormat() : "";
+  const read = await readPdfForm(pdfPath, filename, api, remote, pageMarkers);
+  if ("error" in read) return { status: "error", message: read.error };
+  const payload: UploadPayload = { form: read.form };
 
   // --- 6. Talk to docling-serve via sync or async transport ---
   log(`send ${serverUrl} file=${filename}`);
-  const outcome = await fetchConvertResult(serverUrl, form, api);
+  const outcome = await fetchConvertResult(serverUrl, payload, api, cancel);
+  payload.form = null;
+  // Hint context: only add remote-API causes when the feature actually ran.
+  const hintCtx = {
+    enabled: !!remote,
+    providerUrl: remote && settings ? settings.url : "",
+  };
   if (!outcome.ok) {
-    return { status: "error", message: outcome.message };
+    return outcome.cancelled
+      ? { status: "skipped", reason: outcome.message }
+      : {
+          status: "error",
+          message: enrichRemotePicError(outcome.message, hintCtx),
+        };
+  }
+  // Aborted after the result arrived: write nothing to Zotero.
+  if (cancel?.cancelled) {
+    return { status: "skipped", reason: cancel.reason ?? "Cancelled" };
   }
   const data = outcome.data;
 
@@ -880,7 +667,7 @@ async function convertAttachmentInner(
     const raw = `Conversion ${data.status ?? "unknown"}: ${formatServerErrors(data)}`;
     return {
       status: "error",
-      message: enrichServerError(raw),
+      message: enrichRemotePicError(enrichServerError(raw), hintCtx),
     };
   }
   const rawMarkdown = data.document?.md_content;
@@ -898,7 +685,19 @@ async function convertAttachmentInner(
   // catch it — normalise to null for the helpers below.
   const parentItem = Zotero.Items.get(parentItemID) || null;
   const fm = addFrontmatter ? buildFrontmatter(parentItem) : "";
-  const body = fm ? stripExistingFrontmatter(rawMarkdown) : rawMarkdown;
+  let body = fm ? stripExistingFrontmatter(rawMarkdown) : rawMarkdown;
+  // Page markers (#76) go into the body, so frontmatter stays first.
+  if (pageMarkers) {
+    body = applyPageMarkers(
+      body,
+      data.document?.json_content,
+      markerFormat,
+      filename,
+    );
+  }
+  // The DoclingDocument JSON can be as large as the markdown (embedded images
+  // included): drop it before the file writes below. It is never saved.
+  if (data.document) delete data.document.json_content;
   const markdown = fm ? `${fm}\n${body}` : body;
 
   // --- 8. Resolve output destinations ---
@@ -934,9 +733,10 @@ async function convertAttachmentInner(
   }
 
   // --- 10. Import as a Zotero attachment (if enabled) ---
-  // Both the import and the follow-up setField/saveTx go through the global
-  // DB lock — parallel batches (maxConcurrency > 1) otherwise race on
-  // SQLite transactions and intermittently fail.
+  // The import goes through the global DB lock — parallel batches
+  // (maxConcurrency > 1) otherwise race on SQLite transactions and
+  // intermittently fail. The title is set by importFromFile in the same
+  // transaction, rather than by a second save afterwards.
   let attachmentID: number | undefined;
   if (attachToItem) {
     let newAttachment: Zotero.Item;
@@ -946,6 +746,7 @@ async function convertAttachmentInner(
           file: tmpPath,
           parentItemID,
           contentType: "text/markdown",
+          title: mdName,
         }),
       );
     } catch (e) {
@@ -954,16 +755,6 @@ async function convertAttachmentInner(
         status: "error",
         message: `Failed to import attachment: ${(e as Error).message}`,
       };
-    }
-    try {
-      await withDbLock(async () => {
-        newAttachment.setField("title", mdName);
-        await newAttachment.saveTx();
-      });
-    } catch (e) {
-      Zotero.debug(
-        `${LOG} title set failed (non-fatal): ${(e as Error).message}`,
-      );
     }
     attachmentID = newAttachment.id;
 
@@ -983,15 +774,28 @@ async function convertAttachmentInner(
   // Naming: citationKey when set on the parent (BBT), else parent's Zotero key.
   // Two PDFs under one parent will produce the same export filename — last
   // write wins. Documented in the README.
+  //
+  // Written to a per-item temp file and moved into place, so the export is
+  // always one complete conversion. With Parallel conversions > 1, two PDFs
+  // under one parent write this path at the same time; a direct write could
+  // interleave them, and a folder watcher (Obsidian, an indexer) could read
+  // a half-written file.
   let exportWarning: string | undefined;
   if (exportFolder) {
+    let exportTmpPath: string | undefined;
     try {
       await IOUtils.makeDirectory(exportFolder, { ignoreExisting: true });
       const exportName = `${exportBaseName(parentItem)}.md`;
       const exportPath = PathUtils.join(exportFolder, exportName);
-      await IOUtils.writeUTF8(exportPath, markdown);
+      exportTmpPath = `${exportPath}.${item.key}.tmp`;
+      await IOUtils.writeUTF8(exportPath, markdown, { tmpPath: exportTmpPath });
       log(`exported ${exportPath}`);
     } catch (e) {
+      if (exportTmpPath) {
+        await IOUtils.remove(exportTmpPath, { ignoreAbsent: true }).catch(
+          () => {},
+        );
+      }
       const message = `Failed to write to export folder: ${(e as Error).message}`;
       Zotero.debug(`${LOG} ${message}`);
       // If the export folder was the only output, the conversion produced
@@ -1020,6 +824,76 @@ async function convertAttachmentInner(
         : undefined,
     warning: exportWarning,
   };
+}
+
+/**
+ * Read a PDF and build its upload form. The bytes stay local to this
+ * function: the form's Blob holds its own copy, so once the transport drops
+ * the form after uploading, nothing keeps the PDF in memory.
+ */
+async function readPdfForm(
+  pdfPath: string,
+  filename: string,
+  api: WebApis,
+  remote: RemotePicField | undefined,
+  pageMarkers: boolean,
+): Promise<{ form: FormData } | { error: string }> {
+  let pdfBytes: Uint8Array;
+  try {
+    pdfBytes = await IOUtils.read(pdfPath);
+  } catch (e) {
+    return { error: `Failed to read PDF: ${(e as Error).message}` };
+  }
+  try {
+    return {
+      form: buildConvertForm(pdfBytes, filename, api, remote, pageMarkers),
+    };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+}
+
+const DEFAULT_PAGE_MARKER_FORMAT = "<!-- page {page} -->";
+
+/** The marker format pref; an empty one falls back to the default. */
+function pageMarkerFormat(): string {
+  const raw = String(getPref("pageMarkerFormat") ?? "");
+  return raw.trim() ? raw : DEFAULT_PAGE_MARKER_FORMAT;
+}
+
+/**
+ * Replace docling's page-break sentinels with page markers. Never fails a
+ * conversion, and never writes a page number it can't be sure of: if the
+ * JSON is missing or doesn't match the markdown, the sentinels are removed,
+ * no page numbers are written, and a warning goes to the debug output.
+ */
+function applyPageMarkers(
+  md: string,
+  jsonContent: unknown,
+  format: string,
+  filename: string,
+): string {
+  try {
+    const res = numberPageBreaks(md, jsonContent, format);
+    if (!res.exact) {
+      const why =
+        jsonContent === undefined || jsonContent === null
+          ? "docling-serve returned no DoclingDocument JSON"
+          : res.breaks === null
+            ? "docling-serve's DoclingDocument JSON couldn't be read"
+            : res.captionSpansPages
+              ? "a caption's content spans pages, which older docling versions number differently"
+              : `the markdown has ${res.sentinels} page breaks but the JSON has ${res.breaks}`;
+      log(
+        `page markers: no page numbers written for ${filename}, rather than guess: ${why}`,
+      );
+    }
+    return res.markdown;
+  } catch (e) {
+    // Not expected (the helpers don't throw); keep the text, drop sentinels.
+    log(`page markers: skipped for ${filename} (${(e as Error).message})`);
+    return md.split(PAGE_BREAK_SENTINEL).join("");
+  }
 }
 
 /**
@@ -1069,37 +943,6 @@ export async function preflightServer(): Promise<boolean> {
  * http://host:9292/upstream/docling-serve (issue #44). A query string or
  * fragment is rejected because appending a path after it would break.
  */
-/**
- * One-time cleanup for servers configured as http://user:pass@host. URL
- * credentials are now rejected (they were silently dropped before), so move
- * them into the Basic auth settings — unless another auth scheme is already
- * set up, in which case keep that and just strip the URL. Without this,
- * auto-convert for such users would only report "docling-serve isn't
- * running".
- */
-export function migrateUrlCredentials(): void {
-  const raw = ((getPref("serverUrl") as string) ?? "").trim();
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    return;
-  }
-  if (!parsed.username && !parsed.password) return;
-  const user = decodeURIComponent(parsed.username);
-  const pass = decodeURIComponent(parsed.password);
-  parsed.username = "";
-  parsed.password = "";
-  const scheme = ((getPref("authScheme") as string) ?? "none").toLowerCase();
-  if (scheme === "none" || scheme === "") {
-    setPref("authScheme", "basic");
-    setPref("authUsername", user);
-    setPref("authSecret", pass);
-  }
-  setPref("serverUrl", parsed.toString().replace(/\/+$/, ""));
-  log("moved credentials out of the server URL");
-}
-
 export function normalizeServerUrl(
   raw: string,
 ): { ok: true; url: string } | { ok: false; message: string } {
@@ -1150,10 +993,11 @@ export function normalizeServerUrl(
 export async function testServerConnection(
   serverUrl: string,
 ): Promise<{ ok: true; serverUrl: string } | { ok: false; message: string }> {
+  await settleSecrets();
   const normalized = normalizeServerUrl(serverUrl);
   if (!normalized.ok) return normalized;
   const url = normalized.url;
-  let api: ReturnType<typeof getWebApis>;
+  let api: WebApis;
   try {
     api = getWebApis();
   } catch (e) {
