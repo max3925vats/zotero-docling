@@ -1,5 +1,6 @@
 import { assert } from "chai";
-import { buildConvertForm } from "../src/modules/convert";
+import { buildConvertForm, pageMarkersActive } from "../src/modules/convert";
+import { PAGE_BREAK_SENTINEL } from "../src/utils/pageMarkers";
 import { config } from "../package.json";
 
 const PREFIX = config.prefsPrefix;
@@ -21,6 +22,8 @@ const TOUCHED_KEYS = [
   "pictureDescriptionPreset",
   "ocrLang",
   "advancedJson",
+  "pageMarkers",
+  "pageMarkerFormat",
 ];
 
 function setPref(key: string, value: unknown): void {
@@ -46,6 +49,7 @@ function defaultPrefs(): void {
   setPref("pictureDescriptionPreset", "default");
   setPref("ocrLang", "");
   setPref("advancedJson", "");
+  setPref("pageMarkers", false);
 }
 
 function getApi(): { FormData: typeof FormData; Blob: typeof Blob } {
@@ -162,5 +166,147 @@ describe("buildConvertForm", function () {
       () => buildConvertForm(bytes, "p.pdf", getApi()),
       /advancedJson must be a JSON object/,
     );
+  });
+
+  describe("remote picture API field", function () {
+    const remote = {
+      name: "picture_description_api" as const,
+      value: '{"url":"http://x/v1/chat/completions"}',
+    };
+
+    it("leaves the form unchanged when no remote field is passed", function () {
+      const f = buildConvertForm(bytes, "a.pdf", getApi());
+      assert.isNull(f.get("picture_description_api"));
+      assert.isNull(f.get("picture_description_custom_config"));
+    });
+
+    it("adds the field, forces description on and drops the preset", function () {
+      setPref("doPictureDescription", false);
+      setPref("pictureDescriptionPreset", "smolvlm");
+      const f = buildConvertForm(bytes, "a.pdf", getApi(), remote);
+      assert.strictEqual(f.get("picture_description_api"), remote.value);
+      assert.strictEqual(f.get("do_picture_description"), "true");
+      assert.isNull(f.get("picture_description_preset"));
+    });
+
+    it("keeps it when Advanced JSON sets a remote field to null (null means not set)", function () {
+      setPref(
+        "advancedJson",
+        JSON.stringify({ picture_description_custom_config: null }),
+      );
+      const f = buildConvertForm(bytes, "a.pdf", getApi(), remote);
+      assert.strictEqual(f.get("picture_description_api"), remote.value);
+      assert.isNull(f.get("picture_description_custom_config"));
+    });
+
+    it("lets Advanced JSON replace it, and never sends both fields", function () {
+      setPref(
+        "advancedJson",
+        JSON.stringify({ picture_description_custom_config: { a: 1 } }),
+      );
+      const f = buildConvertForm(bytes, "a.pdf", getApi(), remote);
+      assert.isNull(f.get("picture_description_api"));
+      assert.strictEqual(f.get("picture_description_custom_config"), '{"a":1}');
+    });
+  });
+
+  describe("page markers (#76)", function () {
+    function entries(form: FormData): string[] {
+      const out: string[] = [];
+      form.forEach((v, k) => {
+        if (k !== "files") out.push(`${k}=${String(v)}`);
+      });
+      return out;
+    }
+
+    it("When page markers are off, then the form is exactly today's form", function () {
+      // Arrange: the same prefs, once with the pref unset and once off.
+      clearPref("pageMarkers");
+      const unset = entries(buildConvertForm(bytes, "p.pdf", getApi()));
+      setPref("pageMarkers", false);
+      setPref("pageMarkerFormat", "[p{page}]");
+      // Act
+      const off = buildConvertForm(bytes, "p.pdf", getApi());
+      // Assert
+      assert.deepStrictEqual(entries(off), unset);
+      assert.deepStrictEqual(off.getAll("to_formats"), ["md"]);
+      assert.isNull(off.get("md_page_break_placeholder"));
+      assert.isFalse(pageMarkersActive());
+    });
+
+    it("When page markers are on, then it asks for md and json and sends the private sentinel", function () {
+      // Arrange
+      setPref("pageMarkers", true);
+      setPref("pageMarkerFormat", "[p{page}]");
+      // Act
+      const form = buildConvertForm(bytes, "p.pdf", getApi());
+      // Assert
+      assert.deepStrictEqual(form.getAll("to_formats"), ["md", "json"]);
+      assert.deepStrictEqual(form.getAll("md_page_break_placeholder"), [
+        PAGE_BREAK_SENTINEL,
+      ]);
+      // The user's format is applied by the plugin, never sent.
+      assert.notInclude(entries(form).join("\n"), "[p{page}]");
+      assert.isTrue(pageMarkersActive());
+    });
+
+    it("When Advanced JSON sets md_page_break_placeholder, then only its value is sent and numbering is off", function () {
+      // Arrange
+      setPref("pageMarkers", true);
+      setPref("advancedJson", '{"md_page_break_placeholder": "---PB---"}');
+      // Act
+      const form = buildConvertForm(bytes, "p.pdf", getApi());
+      // Assert
+      assert.deepStrictEqual(form.getAll("md_page_break_placeholder"), [
+        "---PB---",
+      ]);
+      assert.deepStrictEqual(form.getAll("to_formats"), ["md"]);
+      assert.isFalse(pageMarkersActive());
+    });
+
+    it("When Advanced JSON sets to_formats, then only its formats are sent and numbering is off", function () {
+      // Arrange
+      setPref("pageMarkers", true);
+      setPref("advancedJson", '{"to_formats": ["md", "text"]}');
+      // Act
+      const form = buildConvertForm(bytes, "p.pdf", getApi());
+      // Assert
+      assert.deepStrictEqual(form.getAll("to_formats"), ["md", "text"]);
+      assert.isNull(form.get("md_page_break_placeholder"));
+      assert.isFalse(pageMarkersActive());
+    });
+
+    for (const key of ["to_formats", "md_page_break_placeholder"]) {
+      it(`When Advanced JSON sets ${key} to null, then it counts as not set and page markers still apply`, function () {
+        // Arrange — buildConvertForm skips null values, so null must not
+        // switch numbering off either.
+        setPref("pageMarkers", true);
+        setPref("advancedJson", JSON.stringify({ [key]: null }));
+        // Act
+        const form = buildConvertForm(bytes, "p.pdf", getApi());
+        // Assert
+        assert.isTrue(pageMarkersActive());
+        assert.deepStrictEqual(form.getAll("to_formats"), ["md", "json"]);
+        assert.strictEqual(
+          form.get("md_page_break_placeholder"),
+          PAGE_BREAK_SENTINEL,
+        );
+      });
+    }
+
+    it("When Advanced JSON sets other fields, then page markers still apply", function () {
+      // Arrange
+      setPref("pageMarkers", true);
+      setPref("advancedJson", '{"do_ocr": false}');
+      // Act
+      const form = buildConvertForm(bytes, "p.pdf", getApi());
+      // Assert
+      assert.deepStrictEqual(form.getAll("to_formats"), ["md", "json"]);
+      assert.strictEqual(
+        form.get("md_page_break_placeholder"),
+        PAGE_BREAK_SENTINEL,
+      );
+      assert.isTrue(pageMarkersActive());
+    });
   });
 });

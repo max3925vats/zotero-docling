@@ -1,0 +1,21 @@
+{
+  "firstPage": 1,
+  "breaks": [
+    {
+      "prev": 1,
+      "next": 2
+    },
+    {
+      "prev": 3,
+      "next": 4
+    },
+    {
+      "prev": 3,
+      "next": 4
+    },
+    {
+      "prev": 4,
+      "next": 5
+    }
+  ]
+}

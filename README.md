@@ -11,6 +11,7 @@ the same parent item.
 [![CI](https://img.shields.io/github/actions/workflow/status/max3925vats/zotero-docling/ci.yml?style=flat-square&label=CI)](https://github.com/max3925vats/zotero-docling/actions)
 [![Using Zotero Plugin Template](https://img.shields.io/badge/Using-Zotero%20Plugin%20Template-blue?style=flat-square&logo=github)](https://github.com/windingwind/zotero-plugin-template)
 [![Powered by Docling](https://img.shields.io/badge/Powered%20by-Docling-052FAD?style=flat-square)](https://github.com/docling-project/docling)
+[![Zotero Plugins grade](https://zoteroplugins.org/badge/zotero-docling.svg)](https://zoteroplugins.org/p/zotero-docling)
 
 ---
 
@@ -71,13 +72,21 @@ You need both.
 - **Auto-convert on import** (opt-in): newly imported PDFs are converted
   automatically with a 3-second debounce that handles bulk imports gracefully.
 - **Optional authentication**: Bearer token / Basic auth / Custom header
-  schemes for protected `docling-serve` instances. Default is no auth.
+  schemes for protected `docling-serve` instances. Default is no auth. The
+  secret is stored in Zotero's login manager, not in plain-text prefs (see
+  [SECURITY.md](SECURITY.md)).
+- **Remote vision APIs for picture descriptions** (opt-in): describe figures
+  with OpenAI, Anthropic, OpenRouter, Ollama, LM Studio, vLLM or any
+  OpenAI-compatible endpoint instead of a local model. See
+  [Remote vision APIs](#remote-vision-apis-for-picture-descriptions).
 - **Full Docling options surfaced**: pipeline (standard / VLM), OCR + language,
   table mode, formula / code / chart / picture enrichments, VLM presets, plus
   an Advanced JSON escape hatch for anything not in the UI.
 - **Exclude images** (opt-in): keep the markdown text-and-tables only — each
   figure becomes a tiny placeholder comment instead of megabytes of embedded
   base64 image data. Tick **Exclude images** in **Settings → Output**.
+- **Page numbers** (opt-in): mark where each PDF page starts in the
+  markdown, with the exact page number. See [Page numbers](#page-numbers).
 - **Remove images from existing markdown**: right-click already-converted
   items (or **Tools → Docling: Remove images from markdown…**) to rewrite
   their `.md` attachments in place, swapping every embedded image for a
@@ -100,7 +109,9 @@ You need both.
 
 - **Zotero** 8.0 – 10.0.x (tested on Zotero 10.0.3; CI runs the test suite on
   Zotero 8.0.4, 10.0.6 and the current beta). For Zotero 7, use the 0.4.x
-  releases.
+  releases. If you roll back from 0.6.0 to 0.5.x or 0.4.x, re-enter your
+  docling-serve credential: 0.6.0 moves it out of the plain-text prefs, so
+  older versions send requests without it (HTTP 401) until you do.
 - **[docling-serve](https://github.com/docling-project/docling-serve)** running
   locally or reachable over HTTP.
 - For VLM pipelines: enough RAM/disk for the model weights (Granite-Docling
@@ -288,6 +299,108 @@ The image data is gone for good after this — re-convert the PDF if you
 ever need the figures back. Code blocks inside the markdown are left
 untouched.
 
+### Page numbers
+
+Tick **Add page-number markers** in **Settings → Output** to mark where each
+PDF page starts in the markdown. Each marker uses **Marker format**, where
+`{page}` is replaced by the page number; the default is an HTML comment that
+doesn't show when the markdown is rendered:
+
+```markdown
+<!-- page 1 -->
+
+First page text…
+
+<!-- page 2 -->
+```
+
+- The numbers are page positions in the PDF (1, 2, 3, …), not the page
+  numbers printed in a journal. A blank page still gets its marker, so every
+  page appears once and in order.
+- **Cost:** with this on, docling-serve also returns its JSON version of the
+  document, so each response is about twice as large. With embedded images
+  (the default) the images are sent twice.
+- If the plugin can't match docling's page data to the markdown (for
+  example, docling-serve sent no JSON), it writes no page numbers for that
+  file rather than guessing; the reason is in the debug output
+  (**Help → Debug Output Logging**). The rest of the markdown is unchanged.
+  The same applies when a figure or table caption has content on another
+  page, because docling versions before 2.102 number those pages differently.
+- **Limitation:** inside lists, or inline text that runs across a page
+  break, docling places some page breaks late, so a marker can sit a few
+  lines after the true start of its page. The numbers still stay in order.
+- Applies to new conversions and Re-convert. If Advanced JSON sets
+  `md_page_break_placeholder` or `to_formats`, the plugin leaves the
+  markdown as docling-serve returns it.
+
+---
+
+## Remote vision APIs for picture descriptions
+
+By default, picture descriptions use a model that runs inside docling-serve.
+This option sends each figure to a vision model behind an OpenAI-compatible
+API instead. It is off by default.
+
+In **Settings → zotero-docling → Conversion options**, tick **Describe
+pictures with a remote vision API instead of a local model**, then fill in:
+
+| Provider   | API URL filled in for you                       | Key                                                     |
+| ---------- | ----------------------------------------------- | ------------------------------------------------------- |
+| OpenAI     | `https://api.openai.com/v1/chat/completions`    | required                                                |
+| Anthropic  | `https://api.anthropic.com/v1/chat/completions` | required                                                |
+| OpenRouter | `https://openrouter.ai/api/v1/chat/completions` | required                                                |
+| Ollama     | `http://localhost:11434/v1/chat/completions`    | optional (only sent if you enter one for this provider) |
+| LM Studio  | `http://localhost:1234/v1/chat/completions`     | optional (only sent if you enter one for this provider) |
+| vLLM       | `http://localhost:8000/v1/chat/completions`     | optional (only sent if you enter one for this provider) |
+| Custom     | whatever you enter                              | optional (only sent if you enter one for this provider) |
+
+- **Model** is required and has no default (model names change too often).
+  Use a vision-capable model.
+- **API key** is stored in Zotero's login manager, not in prefs, and saved
+  per provider: switching provider shows that provider's key, so one
+  provider's key is never sent to another.
+- **Prompt** defaults to "Describe this image in a few sentences."
+  **Timeout** is per image, in seconds (default 120).
+- **Advanced JSON** still overrides anything set here.
+
+**Server setup.** docling-serve refuses remote calls unless you allow them.
+Start it with both variables set:
+
+```bash
+DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true \
+DOCLING_SERVE_ALLOW_CUSTOM_PICTURE_DESCRIPTION_CONFIG=true \
+docling-serve run
+```
+
+The plugin asks the server (`/v1/capabilities`) which request field it
+accepts. Servers that allow custom picture-description configs get the newer
+`picture_description_custom_config` field, which needs both variables. If
+the server doesn't report the newer field (an older docling-serve, or the
+second variable not set), the plugin uses `picture_description_api`, which
+needs only `DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true`.
+
+**Two machines.** docling-serve makes the call to the provider, from its own
+machine, not from Zotero. `localhost` in the API URL means the server's
+localhost. If docling-serve runs in Docker and the provider (for example
+Ollama) runs on the host, use
+`http://host.docker.internal:11434/v1/chat/completions`.
+
+**Test Remote API is free.** It lists the provider's models
+(`GET …/models`) from this computer, which doesn't use credits. OpenAI,
+Anthropic and OpenRouter ask for confirmation first. No PDF or image is sent.
+It checks that the URL and key work, and whether your model name is in the
+provider's list — not that docling-serve can reach the provider.
+
+**If a conversion fails.** docling-serve 1.36 hides error details, so the
+plugin adds hints: is the server flag set, can the server reach the provider,
+is the model vision-capable, are the settings right. If conversions fail only
+with the remote API on, please open an issue. The newer field relies on an
+undocumented `model_spec` in docling-serve, which may change.
+
+Each figure is sent to the provider you choose, and the key is forwarded to
+docling-serve with every conversion. Use HTTPS if docling-serve is not on
+your own machine. See [SECURITY.md](SECURITY.md).
+
 ---
 
 ## Known limitations
@@ -313,7 +426,11 @@ Practical consequences:
 - Closing the toast or quitting Zotero does **not** stop the server-side
   conversion. The PDF will continue to be processed in the background until
   it completes naturally.
-- If you start a long VLM batch and want it to stop, the only way is to
+- To stop a batch from sending any more PDFs, use **Tools → Docling: Stop
+  after the PDFs in progress** (shown while a batch runs). PDFs already sent
+  to docling-serve still finish and are attached, so no server work is
+  wasted.
+- To stop the PDFs docling-serve is already converting, the only way is to
   restart `docling-serve`.
 - Once the upstream cancel API exists, we'll add a cancel button that
   actually does what it says.
@@ -345,6 +462,22 @@ If status polls start failing repeatedly (server crashed mid-task, network
 blip, a proxy returning errors), the plugin keeps trying until Max wait, and
 a one-time toast appears around the tenth consecutive failure so a dead
 server isn't silent.
+
+### Parallel conversions
+
+**Settings → zotero-docling → Parallel conversions** (default 1) sets how
+many PDFs one batch sends to docling-serve at a time. How many the server
+actually converts at once is a server setting:
+`DOCLING_SERVE_ENG_LOC_NUM_WORKERS`, which defaults to **2**. So on a stock
+server, **2 with the async endpoint turned on** is the setting that helps;
+anything above the server's worker count just waits in its queue.
+
+Raise the server side with the environment variable, for example
+`DOCLING_SERVE_ENG_LOC_NUM_WORKERS=4 docling-serve run`. **Don't** use
+`--workers` / `UVICORN_WORKERS` for this: that starts several server
+processes, each with its own in-memory task list, so an async job submitted
+to one process can't be found by a status check that lands on another, and
+the conversion can fail with `Poll HTTP 404`.
 
 ---
 

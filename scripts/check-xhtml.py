@@ -11,6 +11,10 @@ This guard parses every `addon/**/*.xhtml` inside a namespace-declaring wrapper
 so the fragment form and the `html:` prefix are valid, and reports the first
 structural error per file. Placeholder tokens like `__addonRef__` are fine —
 they are just attribute text to the parser.
+
+It also rejects inline event handlers (`onload=`, `oncommand=`, …): Zotero 11's
+content security policy blocks them, so the pane would load but never wire up.
+Attach listeners from a pane script instead (see `addon/content/scripts/`).
 """
 
 import glob
@@ -26,6 +30,15 @@ WRAPPER_OPEN = (
 WRAPPER_CLOSE = "</root>"
 
 
+def inline_handlers(root):
+    """Yield (tag, attribute) for every inline on* event-handler attribute."""
+    for el in root.iter():
+        for name in el.attrib:
+            local = name.rsplit("}", 1)[-1]
+            if local.lower().startswith("on"):
+                yield el.tag.rsplit("}", 1)[-1], local
+
+
 def main() -> int:
     files = sorted(glob.glob("addon/**/*.xhtml", recursive=True))
     if not files:
@@ -33,18 +46,31 @@ def main() -> int:
         return 1
 
     failures = []
+    handlers = []
     for path in files:
         with open(path, encoding="utf-8") as fh:
             body = fh.read()
         try:
-            ET.fromstring(WRAPPER_OPEN + body + WRAPPER_CLOSE)
+            root = ET.fromstring(WRAPPER_OPEN + body + WRAPPER_CLOSE)
         except ET.ParseError as exc:
             failures.append((path, exc))
+            continue
+        handlers.extend((path, tag, attr) for tag, attr in inline_handlers(root))
 
     if failures:
         print("check-xhtml: malformed XHTML fragment(s):", file=sys.stderr)
         for path, exc in failures:
             print(f"  {path}: {exc}", file=sys.stderr)
+        return 1
+
+    if handlers:
+        print(
+            "check-xhtml: inline event handler(s) found — Zotero 11's CSP "
+            "blocks these; add the listener from a pane script instead:",
+            file=sys.stderr,
+        )
+        for path, tag, attr in handlers:
+            print(f"  {path}: <{tag} {attr}=...>", file=sys.stderr)
         return 1
 
     print(f"check-xhtml: {len(files)} XHTML fragment(s) well-formed")

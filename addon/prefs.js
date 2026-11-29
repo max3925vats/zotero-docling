@@ -4,11 +4,11 @@ pref("autoConvert", false);
 pref("skipIfExists", true);
 
 // Optional authentication against a protected docling-serve instance.
-// "none" (default) sends no auth header. Stored in plain text in the user's
-// Zotero profile — see SECURITY.md for the threat model.
+// "none" (default) sends no auth header. The secret itself (bearer token /
+// basic password / custom header value) is stored in the login manager, not
+// here — see SECURITY.md for the threat model.
 pref("authScheme", "none"); // "none" | "bearer" | "basic" | "custom"
 pref("authUsername", ""); // basic auth username
-pref("authSecret", ""); // bearer token / basic password / custom header value
 pref("authHeaderName", ""); // custom scheme only
 
 // Tier 1: essentials → docling-serve form fields
@@ -20,6 +20,12 @@ pref("tableMode", "accurate"); // table_mode: "accurate" | "fast"
 // inline); true → "placeholder" (each image becomes a tiny <!-- image -->
 // comment, so the .md keeps text and tables only).
 pref("excludeImages", false);
+// Page-number markers (#76). Off by default. When on, docling-serve is also
+// asked for its JSON (to_formats=json) and a private page-break placeholder,
+// and the plugin writes the exact PDF page number at each page start using
+// pageMarkerFormat ({page} = PDF page number). Roughly doubles the response.
+pref("pageMarkers", false);
+pref("pageMarkerFormat", "<!-- page {page} -->");
 
 // Tier 2: enrichments
 pref("doFormulaEnrichment", false); // do_formula_enrichment
@@ -36,6 +42,14 @@ pref("pictureDescriptionPreset", "default"); // picture_description_preset
 // survives reopening the pane and "__custom__" is never sent to the server.
 pref("vlmPresetCustom", "");
 pref("pictureDescriptionPresetCustom", "");
+// Remote vision API for picture description (#17). The API key is NOT a pref:
+// it lives in the login manager (see src/utils/secrets.ts).
+pref("remotePicApiEnabled", false);
+pref("remotePicApiProvider", "openai"); // openai|anthropic|openrouter|ollama|lmstudio|vllm|custom
+pref("remotePicApiUrl", "https://api.openai.com/v1/chat/completions");
+pref("remotePicApiModel", "");
+pref("remotePicApiPrompt", "");
+pref("remotePicApiTimeoutSec", 120);
 pref("ocrLang", ""); // comma-separated, e.g. "en,fr,de"
 
 // Tier 4: advanced — JSON object whose top-level keys are merged into the
@@ -45,7 +59,7 @@ pref("advancedJson", "");
 // Async transport (Phase 4). Off by default — the sync endpoint is faster
 // for short conversions. Turn on for long VLM jobs that would otherwise 504.
 pref("useAsyncEndpoint", false);
-pref("asyncPollIntervalSec", 5); // poll cadence in seconds (min 1)
+pref("asyncPollIntervalSec", 5); // longest gap between status checks, s (min 1); checks start at 1 s and double up to this
 // Absolute client-side wait ceiling for one async task, in minutes. Does NOT
 // cancel the server-side task (no upstream cancel API; see README). Range
 // [0, 1440]; 0 = no limit. Default 240 (4 hours) — enough for most VLM
@@ -66,8 +80,10 @@ pref("syncTimeoutMin", 10);
 
 // Phase 5a: client-side polish
 // Concurrent conversions in a batch (1 = sequential, current behavior).
-// More only helps when paired with the async endpoint AND a server started
-// with --workers >= 2; otherwise requests just queue server-side.
+// docling-serve's local engine runs DOCLING_SERVE_ENG_LOC_NUM_WORKERS
+// conversions at once (default 2); more than that just queues server-side.
+// Not uvicorn's --workers: each worker process keeps its own in-memory task
+// list, so async status polls can land on the wrong process and 404.
 pref("maxConcurrency", 1);
 // Prepend YAML frontmatter (title/authors/year/doi/url/zotero_key/citation_key)
 // to every .md output. Off-by-default would be a regression — most lit-lake
