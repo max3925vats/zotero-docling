@@ -1,3 +1,6 @@
+# Built with Zensical (the successor to Material for MkDocs), which reads
+# this mkdocs.yml as is. See https://zensical.org/docs/compatibility/mkdocs/
+
 site_name: zotero-docling
 site_description: Convert Zotero PDF attachments to Markdown with Docling.
 site_url: https://max3925vats.github.io/zotero-docling/

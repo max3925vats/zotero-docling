@@ -36,10 +36,10 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-docs.txt
-      - name: Install MkDocs
+      - name: Install Zensical
         run: pip install -r requirements-docs.txt
       - name: Build site
-        run: mkdocs build --strict
+        run: zensical build --strict
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
