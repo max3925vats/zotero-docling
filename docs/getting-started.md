@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- **Zotero 8.0 – 10.0.x.** For Zotero 7, use the
+- **Zotero 8.0 – 11.x.** For Zotero 7, use the
   [0.4.0 release](https://github.com/max3925vats/zotero-docling/releases/tag/v0.4.0);
   Zotero keeps offering 0.4.0 to Zotero 7 users.
 - **docling-serve**, running on this computer or reachable over HTTP(S). See

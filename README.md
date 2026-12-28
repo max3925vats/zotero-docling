@@ -1,6 +1,6 @@
 # zotero-docling
 
-A Zotero plugin (Zotero 8 – 10) that converts PDF attachments to structured
+A Zotero plugin (Zotero 8 – 11) that converts PDF attachments to structured
 Markdown using the [Docling](https://github.com/docling-project/docling)
 document-understanding pipeline, and attaches the resulting `.md` file back to
 the same parent item.
@@ -62,7 +62,7 @@ server, which does the conversion, and this plugin, which connects Zotero to it.
 
 ## Requirements
 
-- **Zotero 8.0 – 10.0.x.** For Zotero 7, use
+- **Zotero 8.0 – 11.x.** For Zotero 7, use
   [0.4.0](https://github.com/max3925vats/zotero-docling/releases/tag/v0.4.0).
 - **docling-serve**, local or reachable over HTTP(S).
 

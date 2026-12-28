@@ -59,6 +59,9 @@ jobs:
           - name: Zotero 10.0.6
             url: https://download.zotero.org/client/release/10.0.6/Zotero-10.0.6_linux-x86_64.tar.xz
             experimental: false
+          - name: Zotero 11.0
+            url: https://download.zotero.org/client/release/11.0/Zotero-11.0_linux-x86_64.tar.xz
+            experimental: false
           - name: Zotero beta
             url: https://www.zotero.org/download/client/dl?platform=linux-x86_64&channel=beta
             experimental: true
