@@ -1,6 +1,6 @@
 # zotero-docling
 
-zotero-docling is a Zotero plugin (Zotero 8.0 – 10.0.x) that sends PDF
+zotero-docling is a Zotero plugin (Zotero 8.0 – 11.x) that sends PDF
 attachments to a [docling-serve](https://github.com/docling-project/docling-serve)
 server, gets back Markdown built by the
 [Docling](https://github.com/docling-project/docling) document-understanding

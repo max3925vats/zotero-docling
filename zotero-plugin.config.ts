@@ -55,7 +55,8 @@ export default defineConfig({
           __env__: `"${process.env.NODE_ENV}"`,
         },
         bundle: true,
-        // Zotero 8, 9 and 10 all run on Firefox 140 ESR (0.5.0 dropped Zotero 7).
+        // Lowest supported platform: Zotero 8, 9 and 10 run on Firefox 140 ESR,
+        // Zotero 11 on Firefox 153 ESR (0.5.0 dropped Zotero 7).
         target: "firefox140",
         outfile: `.scaffold/build/addon/content/scripts/${pkg.config.addonRef}.js`,
       },
